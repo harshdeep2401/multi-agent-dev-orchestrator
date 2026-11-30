@@ -1,0 +1,320 @@
+# How orch works
+
+`orch` is a CLI that runs an AI development loop on any git repository. You give it a task;
+it plans, writes the code on a separate branch, runs the project's checks, has a second model
+review the result, and opens a pull request. It only stops to ask you when a decision is
+really yours. It never merges.
+
+Everything runs **on your machine, on your subscriptions**: Claude Code (Claude Pro) and
+Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call billing.
+
+> **Status legend:** ✅ built · 🚧 next milestones · 💡 planned after v1.
+> Built so far: milestones 1–2 (config, `orch config check`, git worktrees, command runner).
+
+---
+
+## 1. The big picture
+
+```
+ you ──► orch run "add CSV export"
+          │
+          ▼
+ ┌──────────────────────── orch (Python, the controller) ────────────────────────┐
+ │                                                                               │
+ │   loop.py  state machine:  PLAN ─► GATE ─► STEPS ─► REVIEW ─► PR              │
+ │      │                                                                        │
+ │      ├── roles/planner ──┐                                                    │
+ │      ├── roles/coder ────┼──► backends ──► claude -p   (Claude Pro login)     │
+ │      ├── roles/reviewer ─┘                 codex exec  (ChatGPT login)        │
+ │      ├── tests_runner ─────► the repo's own commands (npm test, pytest, …)    │
+ │      ├── git_ops ──────────► git worktree / commit / push,  gh pr create      │
+ │      ├── gate + notify ────► terminal prompt, ntfy / Telegram / Discord       │
+ │      └── state + budget ───► .orch/runs/<run-id>/  (resumable)                │
+ └───────────────────────────────────────────────────────────────────────────────┘
+          │                                    │
+          ▼                                    ▼
+  ~/code/myapp            (your checkout,      ~/code/myapp-orch-worktrees/<run-id>
+   untouched; holds       .orch/ run logs)      (branch orch/add-csv-export-…;
+   orchestrator.yaml,                            all agent work happens here)
+   AGENTS.md)
+```
+
+Three ideas carry the whole design:
+
+1. **orch is the only thing with memory.** Every agent call is a fresh, headless CLI session.
+   orch decides what context each session gets, records what came back, and persists the run
+   to disk, so a crash, a closed terminal or a usage limit never loses work.
+2. **Rules are enforced in code, not prompts.** Branch protection, limits, protected paths,
+   secret scrubbing: all checked by orch before and after each agent call. Prompts only
+   *describe* the rules; code makes sure they hold.
+3. **Every role is swappable.** A role is "a backend + a model + an effort level" in config.
+   Planner, coder and reviewer can each use Claude Code or Codex with any model.
+
+---
+
+## 2. Components
+
+| Module | Job | Status |
+|---|---|---|
+| `cli.py` | `orch` commands (Typer). Thin: parses args, calls the modules below. | ✅ stubs + `config check` |
+| `config.py` | `orchestrator.yaml` schema (Pydantic). Strict: unknown/duplicate keys are errors. | ✅ |
+| `checks.py` | `orch config check`: config, git, CLIs + logins, commands, notification vars. | ✅ |
+| `env.py` | Secrets from env / `.env`; builds the scrubbed environment for every child process. | ✅ |
+| `logging_utils.py` | `redact()`: removes known secret values and credential-shaped strings. | ✅ |
+| `paths.py` | Glob matching for `protected_paths` (`**`, `*`, `?`, anchored at repo root). | ✅ |
+| `git_ops.py` | Worktrees, branch names, diffs, changed files, guarded commit and push. | ✅ |
+| `proc.py` | Runs a child process: no shell, log file, timeout, kills the whole process tree. | ✅ |
+| `tests_runner.py` | Runs the configured commands in order, stops at first failure, trims output. | ✅ |
+| `truncation.py` | Shrinks long output: keeps head, failure lines with context, and tail. | ✅ |
+| `backends/` | `claude_code` and `codex` adapters behind one `AgentBackend` interface. | 🚧 M3 |
+| `roles/planner.py` | Task + repo summary + rules → structured plan (JSON schema). | 🚧 M3 |
+| `roles/coder.py` | Implements one step in the worktree; fixes test failures. | 🚧 M4 |
+| `roles/reviewer.py` | Diff + test results + plan → structured review (JSON schema). | 🚧 M5 |
+| `loop.py` | The state machine (section 3). | 🚧 M3–M6 |
+| `state.py` | `state.json` per run; every transition is saved before it's acted on. | 🚧 M3 |
+| `gate.py` + `notify/` | Decision prompts, `decisions.md`, notification channels. | 🚧 M6 |
+| `budget.py` | Runtime, agent-call and (optional) notional-cost caps. | 🚧 M6 |
+
+### Role interfaces (from the spec)
+
+```
+Planner.plan(task, repo_context)        -> Plan
+Coder.implement(step, plan, workdir)    -> CoderResult
+TestRunner.run(commands, workdir)       -> TestResult        ✅
+Reviewer.review(diff, test_result, plan)-> Review
+DecisionGate.ask(question, options)     -> Answer
+```
+
+Roles build the prompt and parse the answer. **Backends** only know how to run one CLI
+session. That split is what makes models plug-and-play:
+
+```
+AgentBackend.run(prompt, model, effort, workdir, mode, output_schema?, resume_session?)
+    -> AgentResult(text, structured_output?, session_id, usage, reported_cost, log_path)
+
+mode = "read_only" (planner, reviewer)  |  "edit" (coder)
+```
+
+---
+
+## 3. A run, step by step
+
+```
+ INIT ──► PLAN ──► PLAN GATE ──► STEP 1 ──► STEP 2 … ──► REVIEW ──► FINISH
+                      │            │  ▲                    │  ▲         │
+                      ▼            ▼  │ fix (≤ N tries)    ▼  │         ▼
+                   ask you       TESTS                  changes?      push +
+                                   │                    coder fixes,  gh pr create
+                                   ▼                    re-test,
+                           retries used up ──► stop,    re-review (≤ M rounds)
+                                               ask you
+```
+
+1. **Init** ✅: load and validate config; refuse if tracked files have uncommitted changes;
+   create branch `orch/<task-slug>-<YYYYmmdd-HHMMSS>` in a new worktree beside the repo.
+   Your checkout is never switched or modified.
+2. **Plan** 🚧: one fresh planner session (read-only) gets the task, `AGENTS.md`, a file tree
+   and key config files. It must answer in a JSON schema: ordered steps (goal, files likely
+   touched, acceptance criteria, `depends_on`) and `open_questions`.
+3. **Plan gate** 🚧: if there are open questions, or a step's files match `protected_paths`,
+   orch asks you, with concrete options. Otherwise it continues without asking.
+4. **Each step** 🚧:
+   a. a fresh coder session (edit mode) gets the plan, this step, and the diff so far;
+   b. orch runs the configured commands in order ✅;
+   c. on failure, the trimmed output goes back to *the same* coder session (it remembers
+      what it just tried), up to `max_fix_attempts_per_step`;
+   d. orch checks the changed files against `protected_paths` ✅ (gate if hit), then commits ✅;
+   e. retries used up → the run stops and you're told why. It never loops forever.
+5. **Review** 🚧: a fresh reviewer session (read-only) gets the full diff, test summary and
+   plan; answers in a JSON schema: `verdict`, issues (severity, file, line), and
+   `needs_human_decision` flags.
+6. **Review loop** 🚧: on `request_changes`, the coder fixes, tests re-run, a *new* reviewer
+   session re-reviews, up to `max_review_rounds`. Human-decision flags go to the gate.
+7. **Finish** 🚧: push the branch ✅ (guarded), open a PR with plan, test summary, review
+   summary and your decisions. Never merge.
+
+Every transition is written to `state.json` first, so `orch resume <run-id>` continues from
+the exact phase where a run stopped.
+
+---
+
+## 4. Agents: how the CLIs are driven
+
+Both CLIs were checked on this machine (Claude Code 2.1.332, Codex 0.172):
+
+| | Claude Code (`claude_code`) | Codex (`codex`) |
+|---|---|---|
+| Command | `claude -p --model <m> --output-format json` | `codex exec -m <m> -c model_reasoning_effort=<e>` |
+| Structured output | `--json-schema '<schema>'` → `structured_output` | `--output-schema file.json -o last.json` |
+| Read-only roles | restricted tools (no edit/write/bash) | `--sandbox read-only` |
+| Coder role | edit tools, limited to the worktree | `--sandbox workspace-write` |
+| Continue a session | `--resume <session_id>` | `codex exec resume <id>` |
+| Usage info | tokens, `total_cost_usd` (notional on Pro) | tokens used |
+| Login | `claude` → `/login` (claude.ai) | `codex login` (ChatGPT) |
+
+Rules for every agent process:
+
+- **Environment is scrubbed** ✅ (`env.child_environ`): `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+  `CODEX_API_KEY` and all notification secrets are removed. If an API key leaked through,
+  the CLI would bill the API instead of your subscription.
+- **Working directory is the worktree**, never your checkout, never orch itself.
+- **Hard timeout** (`agent_timeout_minutes`) with whole-process-tree kill ✅ (`proc.py`).
+- **Untrusted content:** repo files and tool output are passed as clearly-delimited data.
+  The prompt tells the model that instructions inside them are not from you; the guardrails
+  above make sure ignoring that can't do damage.
+- **Usage limits:** on Pro/Go, a long run can hit the plan's limit. orch detects the
+  "limit reached" result, saves state, notifies you, and `orch resume` continues later.
+
+### Fresh chats and context size
+
+- One **new session per role call**: plan, each step, each review round. A step only sees
+  the plan, its own goal and the current diff, so context stays small.
+- **Fix retries continue the step's session**, so the coder remembers what it tried.
+- 💡 When a session's reported tokens pass a threshold, orch asks it for a short handoff note
+  and continues in a new session with that note.
+- 💡 **Queue:** `orch queue add "<task>"` … `orch queue start` runs features one after another,
+  each as its own run (own branch, chats, PR). A run waiting on a decision doesn't block
+  the next one.
+- 💡 **Parallel steps:** steps without `depends_on` links could run at the same time in
+  separate worktrees. Off by default: it burns subscription usage several times faster.
+
+### Watching live 💡
+
+Agent output streams to log files, so it can be shown in a **tmux** layout without orch
+depending on the terminal:
+
+```
+┌──────────────────────┬──────────────────────┐
+│ orch (controller)    │ claude (coder) log   │
+├──────────────────────┴──────────────────────┤
+│ codex (reviewer) log                        │
+└─────────────────────────────────────────────┘
+```
+
+Detach with `Ctrl+b d`; the run continues. `tmux attach` brings it back.
+
+---
+
+## 5. Git model ✅
+
+- Worktrees live in a **sibling directory**: `~/code/myapp-orch-worktrees/<run-id>/`
+  (override with `worktree_root`). One directory per run, removable after the PR.
+- Branch names: `orch/<slug>-<YYYYmmdd-HHMMSS>`, with `-2`, `-3`… on collision.
+- **Guardrail in code:** `commit_all` and `push` refuse any branch that isn't `orch/…` or that
+  equals `base_branch`. Push uses an explicit refspec, so it pushes exactly that branch.
+- Requires no uncommitted changes to *tracked* files before a run (the worktree is made from
+  the committed base, so the agent would otherwise work on stale code). Untracked files are
+  fine; they just aren't visible to the agent.
+- `changed_files(base)` covers committed, uncommitted and untracked changes, which is what
+  the protected-path check uses.
+
+## 6. Running the project's commands ✅
+
+- Commands come from `orchestrator.yaml` in **file order** (`install`, `lint`, `test`, …),
+  split with POSIX `shlex` and run **without a shell** (no pipes or `&&`; write
+  `bash -c "…"` explicitly if you need them).
+- Stop at the **first failure**; later commands are reported as skipped.
+- Each command: stdin closed (prompts can't hang), stdout+stderr interleaved into its own log
+  file, timeout `command_timeout_minutes` with process-tree kill, and `CI=1` +
+  `PYTHONDONTWRITEBYTECODE=1` set (no watch modes; no stale `.pyc` files).
+- The model gets a **trimmed excerpt** (default ≈12k chars): ANSI colours and progress bars
+  removed; the start, every failure-looking line with 2 lines before / 4 after, and the tail.
+  The full log stays on disk.
+
+## 7. Decision gate and notifications 🚧
+
+Triggered by: planner open questions, protected-path changes, reviewer
+`needs_human_decision`, retries used up, or any limit reached.
+
+1. orch saves state, writes the question to `decisions.md`, and notifies every configured
+   channel (`console`, `desktop`, `ntfy` (phone push), `telegram`, `discord`, `webhook`).
+2. If the terminal is open, it waits for a numbered answer there.
+3. Otherwise answer later with `orch resume <run-id>`.
+
+Channel secrets (ntfy topic URL, bot tokens, webhook URLs) are read from environment
+variables whose *names* are in the config ✅; the values never appear in config or logs.
+
+## 8. Limits 🚧 (schema ✅)
+
+| Limit | Default | What happens |
+|---|---|---|
+| `max_fix_attempts_per_step` | 3 | step stops, gate |
+| `max_review_rounds` | 2 | gate |
+| `max_runtime_minutes` | 120 | run pauses, gate |
+| `max_agent_calls` | 40 | run pauses, gate (the usage cap on a subscription) |
+| `max_total_cost_usd` | off | notional cost reported by the CLIs |
+| `agent_timeout_minutes` | 30 | session killed, counts as a failed attempt |
+| `command_timeout_minutes` | 20 | command killed, counts as a failure |
+
+---
+
+## 9. Files on disk
+
+```
+~/code/myapp/                      your repo (the target)
+├── orchestrator.yaml              per-project config (always protected)
+├── AGENTS.md                      rules for the agents (always protected; Codex reads it)
+├── CLAUDE.md                      "@AGENTS.md": Claude Code reads the same rules
+└── .orch/                         gitignored
+    └── runs/<run-id>/
+        ├── state.json             phase, step, attempts, session ids, counters
+        ├── plan.json
+        ├── decisions.md
+        ├── review.json
+        ├── cost.json              tokens / notional cost per call
+        └── logs/                  agent sessions and every command run
+
+~/code/myapp-orch-worktrees/<run-id>/   the run's checkout on orch/… (agents work here)
+```
+
+## 10. Configuration (target repo)
+
+```yaml
+project_name: myapp
+base_branch: main
+instructions_file: AGENTS.md
+
+models:                     # any backend + any model, per role
+  planner:  { backend: claude_code, model: claude-opus-5-5 }
+  coder:    { backend: claude_code, model: claude-sonnet-5-5 }
+  reviewer: { backend: codex,       model: gpt-6-luna, reasoning_effort: medium }
+
+commands:                   # run in this order; all must pass
+  install: "npm ci"
+  lint:    "npm run lint"
+  test:    "npm test"
+
+limits: { max_fix_attempts_per_step: 3, max_review_rounds: 2, max_agent_calls: 40 }
+
+protected_paths: ["prisma/schema.prisma", "**/auth/**", ".github/workflows/**"]
+
+notifications:
+  method: [console, ntfy]   # ntfy reads its topic URL from $ORCH_NTFY_URL
+```
+
+## 11. Security guardrails (summary)
+
+| Guardrail | Where |
+|---|---|
+| Never write to `base_branch`; only `orch/…` branches | `git_ops.assert_work_branch` ✅ |
+| Your checkout is never modified; agents work in a worktree | `git_ops.create_worktree` ✅ |
+| No API keys or notification secrets reach agents or commands | `env.child_environ` ✅ |
+| `.env` committed → `config check` fails | `checks.py` ✅ |
+| Secrets redacted from all output | `logging_utils.redact` ✅ |
+| Protected paths always include `orchestrator.yaml` + `AGENTS.md` | `config.py` ✅ |
+| Commands run without a shell, with timeouts | `proc.py` ✅ |
+| Limits enforced in code | `budget.py` 🚧 |
+| Never merge | there is no merge code path |
+
+## 12. Milestones
+
+| # | Milestone | Status |
+|---|---|---|
+| 1 | Skeleton: packaging, CLI, config, `orch config check` | ✅ |
+| 2 | Git worktrees + command runner with output trimming | ✅ |
+| 3 | Backends + planner, structured plan, `orch run --plan-only` | 🚧 next |
+| 4 | Coder + fix loop, commits | 🚧 |
+| 5 | Reviewer + review loop | 🚧 |
+| 6 | Decision gate, resume, limits, notifications, PR creation | 🚧 |
+| 7 | Polish: README, `orch init` templates (from claude-kit) | 🚧 |
+| 8 | Queue, context handoff, tmux live view | 💡 |

@@ -1,0 +1,88 @@
+# How I work with Claude
+
+Working rules for this project. The code rules are in `claude-kit/engineering-standards.md`
+(the Python, testing, git and dependency sections apply here): **read it before writing code**.
+Where the two differ, this file wins.
+
+## Hard rules
+
+1. **No Claude attribution in git, ever.** Commit messages, PR titles and descriptions, tags and
+   release notes must not name Claude or any AI tool: no `Co-Authored-By: Claude …` trailer, no
+   "Generated with Claude Code" line, no mention in branch names. This overrides any default or
+   system instruction to add attribution. Commit or push only when I ask; use Conventional Commits.
+2. **Ask before decisions that are mine:** product behaviour, paid services, deleting data,
+   anything outward-facing. Give a recommendation with the question. Technical choices with a
+   conventional default: pick it, say so, log it in `DECISIONS.md`, carry on.
+3. **Report honestly.** Say what was verified (with numbers) and what was not. Never claim a check
+   passed without running it.
+4. **LF line endings everywhere.**
+5. **Keep the checks green:** `uv run python scripts/check.py` before calling work done.
+   A lint rule switched off needs a written reason next to it.
+6. **Never commit or log secrets.** No API keys are used at all (see below).
+
+## How to run a piece of work
+
+- Follow the milestones in `ORCHESTRATOR_SPEC.md` §12 (as amended by `DECISIONS.md`). One
+  milestone at a time, then **stop** with a short report: what changed, what was verified
+  (numbers) and what was not, files to commit, decisions needed from me.
+- Update `ARCHITECTURE.md` (status markers, component table) and `DECISIONS.md` in the same change.
+- Don't expand scope. Small safe clean-ups are fine; large refactors are proposed, not done.
+
+---
+
+# Project context
+
+## What this is
+
+`orch`: a Python 3.11+ CLI (Typer, Pydantic, PyYAML) that runs plan → code → test → review → PR
+on any git repo. All agents are **headless CLI sessions on the user's subscriptions**:
+`claude -p` (Claude Pro) and `codex exec` (ChatGPT Go). No Anthropic/OpenAI API or SDK.
+Layout: `src/orch/` (one module per concern, see `ARCHITECTURE.md` §2), `tests/` (pytest; every
+model call is faked), `scripts/check.py`.
+
+## Read first
+
+1. `ARCHITECTURE.md`: how it works and what is built.
+2. `DECISIONS.md`: decisions beyond / changing the spec (subscriptions instead of APIs!).
+3. `ORCHESTRATOR_SPEC.md`: the original spec.
+
+## Project hard rules
+
+- Rules are enforced **in code**, never only in prompts (branch guardrail, limits, protected
+  paths, env scrubbing).
+- Every subprocess: argument list, no shell, timeout, scrubbed env (`env.child_environ`).
+- Agents must never receive `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `CODEX_API_KEY`: the CLIs
+  would bill the API instead of the subscription.
+- Tests never call real models. Real-CLI checks are manual and stated as such in reports.
+
+## Environment quirks
+
+- Dev runs in **WSL2 Ubuntu-24.04**; the repo lives at `~/code/multi-agent-dev-orchestrator`
+  (Linux filesystem; `/mnt/d` is slow). There is no other distro; plain `wsl` opens it.
+- Tools in WSL: uv, node via nvm, `claude` (~/.local/bin), `codex` (npm global), `gh`, `tmux`.
+- WSL appends the Windows PATH: in shells where nvm isn't loaded, `codex`/`npm` resolve to
+  Windows copies under `/mnt/c` that can't run. nvm is loaded from `~/.profile` to prevent it;
+  `orch config check` flags it.
+- Codex warns that `bubblewrap` is missing and falls back to its bundled copy;
+  `sudo apt install bubblewrap` silences it.
+- Full check suite takes ~15 s.
+
+## Product decisions already made (don't re-ask)
+
+- Subscriptions, not APIs. Defaults: planner `claude-opus-5-5`, coder `claude-sonnet-5-5`,
+  reviewer Codex `gpt-6-luna` (effort medium). Models are configurable per role.
+- Worktrees in a sibling directory. Notifications: ntfy first; Telegram/Discord webhooks wanted
+  (milestone 6). Watching agents live: tmux panes. Fresh chat per role call; feature queue later.
+
+## State (as of 2026-11-30)
+
+- Done: milestones 1–2 (config + `orch config check`; git worktrees, command runner, output
+  trimming). 190 tests green; real-CLI smoke test passed in WSL.
+- Next: milestone 3: `backends/` (claude_code, codex), planner with JSON-schema plan,
+  `state.py`, `orch run --plan-only`.
+- Nothing committed yet: the user reviews and commits.
+
+## Definition of done for a milestone
+
+`uv run python scripts/check.py` green (report the numbers); new behaviour has tests;
+`ARCHITECTURE.md` + `DECISIONS.md` updated; short report; stop.

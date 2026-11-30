@@ -1,24 +1,45 @@
 # Design decisions
 
-Decisions made while building `orch` that `ORCHESTRATOR_SPEC.md` did not cover.
-Newest at the bottom. Each entry: what, and why.
+Decisions made while building `orch` that `ORCHESTRATOR_SPEC.md` did not cover, or that
+change it. Each entry: what, and why. Newest milestone at the bottom.
 
 ## Milestone 1
 
 1. **The repo root is the orchestrator project.** The spec's `orchestrator/` folder is this repo itself, so there's no extra nesting level.
-2. **Build backend: hatchling. Dependencies are pinned exactly (`==`).** Runtime dependencies are `typer`, `pydantic`, `pyyaml` and `python-dotenv`. Provider SDKs (`anthropic`, `openai`) are added only in the milestone that uses them, keeping the skeleton minimal.
-3. **Models are plug-and-play.** Each role has `provider`, `model`, optional `reasoning_effort`, `max_output_tokens` and `pricing`. The planner and reviewer can use either provider (`anthropic` or `openai`). The coder must be `anthropic`, because it runs through Claude Code (`claude -p`). Model IDs are free strings, not an allow-list, so a new model needs no code change.
-4. **`reasoning_effort` is passed to the provider unchanged.** When it's omitted, OpenAI roles default to `medium` (from the spec) and Anthropic roles get no default (the provider's own default applies).
-5. **Optional per-model `pricing` override** (USD per million tokens). The budget cap needs prices, and a new or unknown model should still be capped correctly.
-6. **Coder cost counts toward `max_total_cost_usd` by default.** This is `limits.count_coder_cost: true` and uses the cost Claude Code reports. Set it to `false` if Claude Code runs on a subscription rather than API billing.
-7. **Commands run without a shell.** Each command string is split with `shlex` (POSIX rules) and run as an argument list. Pipes, `&&` and redirects aren't interpreted. If you need them, write it explicitly, e.g. `bash -c "a && b"`. This keeps behaviour identical across Linux, macOS and WSL and avoids shell injection.
-8. **Commands run in the order they appear in YAML.** Any names are allowed, not just install/lint/test/build. At least one command is required.
-9. **Strict config.** Unknown keys and duplicate YAML keys are errors, to catch typos like `limts:`. All problems are reported at once.
-10. **Always protected:** `orchestrator.yaml` and the configured `instructions_file`, even if not listed in `protected_paths`. Protected paths and `instructions_file` must be relative paths inside the repo.
-11. **Secrets:** process environment takes precedence over `.env`. Values from `.env` are never copied into `os.environ`, so they don't leak into the target repo's test commands. `config check` reports only *where* a key came from, never its value. A `.env` tracked by git is a failure. Output passes through `redact()`, which removes known values and credential-shaped strings.
-12. **API keys are required only for providers called directly** (planner and reviewer). The coder uses Claude Code's own authentication.
-13. **Notifications:** `notifications.method` takes one channel or a list. Channels: `console`, `desktop`, `ntfy` (recommended default for phone pings), `discord`, `telegram`, `webhook`. The config holds only the *names* of the environment variables containing URLs and tokens, never the secrets. Email from the spec is deferred until it's actually built. Channel delivery is implemented in milestone 6.
-14. **Worktrees go in a sibling directory** of the target repo: `../<repo>-orch-worktrees/<run-id>`. This keeps your main checkout untouched and avoids nesting a worktree inside the repo. Implemented in milestone 2.
-15. **Platform:** the code is cross-platform (argument-list `subprocess`, `pathlib`). The recommended runtime is WSL2 on Windows. CI runs on Linux, macOS and Windows.
-16. **`orch config check` exit codes:** 0 when there are no failures (warnings allowed), 1 otherwise. Stub commands exit 2.
-17. **Repo discovery:** commands act on the nearest ancestor directory containing `.git`, or on `--repo/-C PATH`.
+2. **Build backend: hatchling. Dependencies are pinned exactly, managed with uv** (`uv.lock`, `.python-version`, `[dependency-groups] dev`). This follows claude-kit. Runtime dependencies: `typer`, `pydantic`, `pyyaml`, `python-dotenv`.
+3. **Strict config.** Unknown keys and duplicate YAML keys are errors, to catch typos like `limts:`. All problems are reported at once.
+4. **Commands run without a shell.** Each command string is split with `shlex` (POSIX rules) and run as an argument list. Pipes, `&&` and redirects aren't interpreted. If you need them, write it explicitly, e.g. `bash -c "a && b"`. This keeps behaviour identical on Linux, macOS and WSL and avoids shell injection. On native Windows, quote paths or use forward slashes, since `\` is an escape character.
+5. **Commands run in the order they appear in YAML.** Any names are allowed. At least one command is required.
+6. **Always protected:** `orchestrator.yaml` and the configured `instructions_file`, even if not listed. Protected paths and `instructions_file` must be relative paths inside the repo.
+7. **Secrets:** process environment takes precedence over `.env`. Values from `.env` are never copied into `os.environ`. `config check` reports only *where* a variable is set, never its value. A `.env` tracked by git is a failure. Output passes through `redact()`, which removes known values and credential-shaped strings.
+8. **Notifications:** `notifications.method` takes one channel or a list. Channels: `console`, `desktop`, `ntfy` (default recommendation for phone pings), `discord`, `telegram`, `webhook`. The config holds only the *names* of the environment variables containing URLs and tokens. Email from the spec is deferred until it's actually built. Delivery is implemented in milestone 6.
+9. **`orch config check` exit codes:** 0 when there are no failures (warnings allowed), 1 otherwise. Stub commands exit 2.
+10. **Repo discovery:** commands act on the nearest ancestor directory containing `.git`, or on `--repo/-C PATH`.
+
+## Subscriptions instead of APIs (2026-11-30, replaces spec §3 "Models" and §8 "cost")
+
+11. **Every role runs as a headless CLI session on the user's subscription.** Claude Code (`claude -p`, Claude Pro) and Codex (`codex exec`, ChatGPT Go). Both were verified on this machine: `claude-opus-5-5`, `claude-sonnet-5-5` and `gpt-6-luna` all returned schema-valid JSON. The user asked not to use the APIs. The Anthropic/OpenAI SDKs are not dependencies. An API backend can be added later behind the same `AgentBackend` interface.
+12. **Config shape:** each role is `{backend: claude_code | codex, model, reasoning_effort?}`. The spec's `provider` key is gone and is rejected if used. Any role can use either backend, including a Codex coder or a Claude reviewer. Model IDs and effort are passed to the CLI unchanged, so a new model needs no code change. Codex roles default to effort `medium`. Claude Code roles keep Claude Code's default.
+13. **Defaults:** planner Claude Opus, coder Claude Sonnet, reviewer Codex `gpt-6-luna` at `medium`.
+14. **API keys are stripped from every child process:** `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`. If present, the CLIs bill the API instead of the subscription. `config check` warns if they're set, and checks that each CLI is logged in with a subscription (Claude `authMethod: claude.ai`, Codex "Logged in using ChatGPT").
+15. **The budget becomes usage caps.** New `max_agent_calls` (default 40), `agent_timeout_minutes` (30) and `command_timeout_minutes` (20). `max_total_cost_usd` is optional and off by default. When set, it caps the *notional* cost Claude Code reports, since nothing is billed per call on a subscription. Removed: per-model `pricing`, `count_coder_cost`.
+16. **Usage limits:** hitting a plan's limit is treated like any other cap. Save state, notify, `orch resume` later (milestone 6).
+
+## Platform (2026-11-30)
+
+17. **Runtime is WSL2 (Ubuntu 24.04), code lives in the Linux filesystem** (`~/code/…`, not `/mnt/d/…`). `/mnt` drives are 5–10× slower for git and npm and cause line-ending and permission issues. The code stays cross-platform (argument-list `subprocess`, `pathlib`). CI runs on Linux, macOS and Windows.
+18. **LF line endings everywhere** (`.gitattributes: * text=auto eol=lf`). There's one check command, `uv run python scripts/check.py`, which runs lint, format, mypy and pytest, as in CI. This follows claude-kit.
+
+## Milestone 2
+
+19. **Worktrees go in a sibling directory,** `../<repo>-orch-worktrees/<run-id>`, so your checkout is never switched or modified. Override with `worktree_root` (relative to the repo, or absolute).
+20. **Branch name:** `orch/<slug>-<YYYYmmdd-HHMMSS>`, with `-2`, `-3`… on collision. The slug is ASCII, lowercase, at most 40 characters, and cut at a word boundary.
+21. **Clean-state rule:** a run is refused if *tracked* files have uncommitted changes, because the worktree is created from the committed base. Untracked files are allowed.
+22. **Write guardrail in code:** `commit_all` and `push` raise `GuardrailError` unless the branch starts with `orch/` and isn't `base_branch`. Push uses an explicit `refs/heads/X:refs/heads/X` refspec. Removing a worktree keeps its branch.
+23. **Protected-path globs are anchored at the repo root.** `*` and `?` stay within one path segment, `**` matches any number of directories, and a trailing `/` means the whole directory. `[...]` is literal. This is simpler and more predictable than gitignore semantics: write `**/x` to match at any depth.
+24. **The command runner stops at the first failure.** Later commands are reported as `skipped`, which saves time and gives the coder one clear failure to fix. stdin is closed, stdout and stderr are interleaved into one log file per command, and on timeout the whole process tree is killed (process group on POSIX, `taskkill /T` on Windows).
+25. **Every command gets `CI=1` and `PYTHONDONTWRITEBYTECODE=1`** unless your env overrides them. `CI` stops test tools from entering watch mode or prompting. No bytecode fixes a bug the smoke test found: a stale `.pyc` (same size, same timestamp second) made a fixed module keep failing, and `__pycache__` got committed.
+26. **`config check` fails if a CLI resolves to a Windows binary** (`/mnt/<drive>/…`) inside WSL. WSL appends the Windows PATH, so in non-interactive shells `codex` resolved to the Windows npm shim, which can't run. Found by the smoke test.
+27. **Known limitation:** `commit_all` stages everything that isn't gitignored. A target repo needs a proper `.gitignore` for build output. Milestone 4 will show the coder's changed files and check them against protected paths before committing.
+
+28. **Output trimming** (default about 12,000 characters for the model): strip ANSI codes and carriage-return progress bars, clip lines to 400 characters, then keep the head (15%), the tail (40%) and failure-looking lines with 2 lines before and 4 after, using what's left. Gaps are marked `[... N lines omitted ...]`. Full logs stay on disk. Huge logs are read as head plus tail (4 MB maximum).
