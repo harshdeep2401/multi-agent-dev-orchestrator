@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import shlex
+import shutil
+import subprocess
+import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -11,9 +16,9 @@ FULL_CONFIG = textwrap.dedent(
     instructions_file: AGENTS.md
 
     models:
-      planner:  { provider: anthropic, model: claude-opus-5-5 }
-      coder:    { provider: anthropic, model: claude-sonnet-5-5 }
-      reviewer: { provider: openai,    model: gpt-6-luna, reasoning_effort: medium }
+      planner:  { backend: claude_code, model: claude-opus-5-5 }
+      coder:    { backend: claude_code, model: claude-sonnet-5-5 }
+      reviewer: { backend: codex,       model: gpt-6-luna, reasoning_effort: medium }
 
     commands:
       install: "npm ci"
@@ -24,7 +29,6 @@ FULL_CONFIG = textwrap.dedent(
     limits:
       max_fix_attempts_per_step: 3
       max_review_rounds: 2
-      max_total_cost_usd: 10
       max_runtime_minutes: 120
 
     protected_paths:
@@ -47,6 +51,8 @@ MINIMAL_CONFIG = textwrap.dedent(
     """
 )
 
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
 
 @pytest.fixture
 def full_config_text() -> str:
@@ -56,3 +62,44 @@ def full_config_text() -> str:
 @pytest.fixture
 def minimal_config_text() -> str:
     return MINIMAL_CONFIG
+
+
+def py_cmd(code: str) -> str:
+    """A command line running ``code`` with this Python, safe for shlex on every OS."""
+    return f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+
+
+def git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=orch-test@example.test",
+            "-c",
+            "user.name=orch test",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path) -> Path:
+    """A repo with one commit on ``main``, inside its own parent dir (worktrees go beside it)."""
+    repo = tmp_path / "proj"
+    repo.mkdir()
+    git(repo, "init", "--quiet", "--initial-branch=main")
+    git(repo, "config", "user.email", "orch-test@example.test")
+    git(repo, "config", "user.name", "orch test")
+    git(repo, "config", "commit.gpgsign", "false")
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".orch/\n", encoding="utf-8")
+    git(repo, "add", "--all")
+    git(repo, "commit", "--quiet", "-m", "init")
+    return repo

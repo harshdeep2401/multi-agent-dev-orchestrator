@@ -7,28 +7,24 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    ValidationError,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 CONFIG_FILENAME = "orchestrator.yaml"
 
-Provider = Literal["anthropic", "openai"]
+# Every role runs as a headless CLI session logged in with the user's subscription.
+Backend = Literal["claude_code", "codex"]
 NotifyMethod = Literal["console", "desktop", "ntfy", "discord", "telegram", "webhook"]
 NonEmptyStr = Annotated[str, Field(min_length=1)]
 
-# Environment variable that holds the API key for each provider.
-API_KEY_ENV: dict[str, str] = {
-    "anthropic": "ANTHROPIC_API_KEY",
-    "openai": "OPENAI_API_KEY",
-}
+# The CLI each backend drives.
+BACKEND_CLI: dict[str, str] = {"claude_code": "claude", "codex": "codex"}
 
-DEFAULT_REASONING_EFFORT: dict[str, str] = {"openai": "medium"}
+# Reasoning effort used when a role doesn't set one. Claude Code keeps its own default.
+DEFAULT_REASONING_EFFORT: dict[str, str] = {"codex": "medium"}
+
+# If these are set, the CLIs bill the API instead of the subscription, so they are
+# stripped from every agent's environment (and from the target repo's commands).
+API_KEY_ENV_VARS: tuple[str, ...] = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY")
 
 
 class ConfigError(Exception):
@@ -44,43 +40,35 @@ class _Strict(BaseModel):
 # --------------------------------------------------------------------------- models
 
 
-class Pricing(_Strict):
-    """Optional per-model price override, in USD per million tokens."""
-
-    input_usd_per_mtok: float = Field(ge=0)
-    output_usd_per_mtok: float = Field(ge=0)
-
-
 class ModelConfig(_Strict):
-    """Which provider and model a role uses. Every field is configurable."""
+    """Which CLI backend and model a role uses. Every field is configurable."""
 
-    provider: Provider
+    backend: Backend
+    # Passed to the CLI unchanged (`claude --model`, `codex -m`), so new models need no code.
     model: NonEmptyStr
-    # Passed through to the provider as-is (e.g. OpenAI ``reasoning.effort``).
+    # Passed unchanged (`claude --effort`, codex `model_reasoning_effort`).
     reasoning_effort: NonEmptyStr | None = None
-    max_output_tokens: int | None = Field(default=None, gt=0)
-    pricing: Pricing | None = None
 
     @model_validator(mode="before")
     @classmethod
     def _default_effort(cls, data: Any) -> Any:
         if isinstance(data, dict) and data.get("reasoning_effort") is None:
-            default = DEFAULT_REASONING_EFFORT.get(str(data.get("provider")))
+            default = DEFAULT_REASONING_EFFORT.get(str(data.get("backend")))
             if default is not None:
                 return {**data, "reasoning_effort": default}
         return data
 
 
 def _default_planner() -> ModelConfig:
-    return ModelConfig(provider="anthropic", model="claude-opus-5-5")
+    return ModelConfig(backend="claude_code", model="claude-opus-5-5")
 
 
 def _default_coder() -> ModelConfig:
-    return ModelConfig(provider="anthropic", model="claude-sonnet-5-5")
+    return ModelConfig(backend="claude_code", model="claude-sonnet-5-5")
 
 
 def _default_reviewer() -> ModelConfig:
-    return ModelConfig(provider="openai", model="gpt-6-luna", reasoning_effort="medium")
+    return ModelConfig(backend="codex", model="gpt-6-luna", reasoning_effort="medium")
 
 
 class ModelsConfig(_Strict):
@@ -88,23 +76,17 @@ class ModelsConfig(_Strict):
     coder: ModelConfig = Field(default_factory=_default_coder)
     reviewer: ModelConfig = Field(default_factory=_default_reviewer)
 
-    @model_validator(mode="after")
-    def _coder_runs_on_claude_code(self) -> ModelsConfig:
-        if self.coder.provider != "anthropic":
-            raise ValueError(
-                "models.coder.provider must be 'anthropic': the coder runs through "
-                "Claude Code (`claude -p`)"
-            )
-        return self
-
 
 class LimitsConfig(_Strict):
     max_fix_attempts_per_step: int = Field(default=3, ge=0)
     max_review_rounds: int = Field(default=2, ge=0)
-    max_total_cost_usd: float = Field(default=10.0, gt=0)
     max_runtime_minutes: int = Field(default=120, gt=0)
-    # Count the cost Claude Code reports for the coder against max_total_cost_usd.
-    count_coder_cost: bool = True
+    # Total agent sessions (planner + coder + reviewer) per run: the usage cap on a subscription.
+    max_agent_calls: int = Field(default=40, gt=0)
+    # Notional cost as reported by the CLIs. Off by default: a subscription isn't billed per call.
+    max_total_cost_usd: float | None = Field(default=None, gt=0)
+    agent_timeout_minutes: int = Field(default=30, gt=0)
+    command_timeout_minutes: int = Field(default=20, gt=0)
 
 
 class NtfyConfig(_Strict):
@@ -169,6 +151,16 @@ class NotificationsConfig(_Strict):
                 needed[method] = [self.webhook.url_env]
         return needed
 
+    def secret_env_vars(self) -> list[str]:
+        """Every env var name that may hold a notification secret (enabled or not)."""
+        return [
+            self.ntfy.url_env,
+            self.discord.webhook_url_env,
+            self.telegram.bot_token_env,
+            self.telegram.chat_id_env,
+            self.webhook.url_env,
+        ]
+
 
 def _ensure_repo_relative(value: str, what: str) -> str:
     for flavour in (PurePosixPath(value), PureWindowsPath(value)):
@@ -189,6 +181,9 @@ class OrchestratorConfig(_Strict):
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     protected_paths: list[NonEmptyStr] = Field(default_factory=list)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    # Where run worktrees go. Default: a sibling of the repo, `../<repo>-orch-worktrees`.
+    # Relative paths are resolved against the repo root.
+    worktree_root: NonEmptyStr | None = None
 
     @field_validator("instructions_file")
     @classmethod
@@ -224,9 +219,15 @@ class OrchestratorConfig(_Strict):
         always = [CONFIG_FILENAME, self.instructions_file.replace("\\", "/")]
         return list(dict.fromkeys([*always, *self.protected_paths]))
 
-    def api_providers(self) -> set[str]:
-        """Providers called directly through their API (the coder uses Claude Code's own auth)."""
-        return {self.models.planner.provider, self.models.reviewer.provider}
+    def backends_in_use(self) -> list[str]:
+        roles = (self.models.planner, self.models.coder, self.models.reviewer)
+        return list(dict.fromkeys(role.backend for role in roles))
+
+    def resolve_worktree_root(self, repo_root: Path) -> Path:
+        if self.worktree_root is None:
+            return repo_root.parent / f"{repo_root.name}-orch-worktrees"
+        root = Path(self.worktree_root).expanduser()
+        return root if root.is_absolute() else (repo_root / root)
 
 
 # --------------------------------------------------------------------------- loading

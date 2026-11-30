@@ -1,14 +1,14 @@
-"""Read secrets from the process environment and the target repo's ``.env``.
+"""Environment handling: secrets from the process env and ``.env``, and clean child envs.
 
-Values from ``.env`` are kept in this object only; they are never copied into
-``os.environ``, so they do not leak into child processes (e.g. the target
-repo's test commands) unless a caller passes them on deliberately.
+Values from ``.env`` are kept in the ``Env`` object only; they are never copied into
+``os.environ``, so they do not leak into child processes (agents, the target repo's
+commands) unless a caller passes them on deliberately.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -45,6 +45,22 @@ class Env:
             return ".env"
         return None
 
-    def values_for(self, names: list[str] | set[str]) -> list[str]:
+    def values_for(self, names: Iterable[str]) -> list[str]:
         """The set values of the given variables (for redaction)."""
         return [v for v in (self.get(n) for n in names) if v]
+
+
+def child_environ(
+    remove: Iterable[str],
+    base: Mapping[str, str] | None = None,
+    extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """A copy of ``base`` (default ``os.environ``) without ``remove``, plus ``extra``.
+
+    Used for every subprocess orch starts, so API keys (which would switch the CLIs from
+    the subscription to API billing) and notification secrets never reach them.
+    """
+    dropped = set(remove)
+    env = {k: v for k, v in (os.environ if base is None else base).items() if k not in dropped}
+    env.update(extra or {})
+    return env

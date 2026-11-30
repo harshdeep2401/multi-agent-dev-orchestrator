@@ -20,26 +20,52 @@ def test_full_spec_example_parses(full_config_text: str) -> None:
     assert cfg.project_name == "example"
     assert cfg.models.planner.model == "claude-opus-5-5"
     assert cfg.models.coder.model == "claude-sonnet-5-5"
-    assert cfg.models.reviewer.provider == "openai"
+    assert cfg.models.reviewer.backend == "codex"
     assert cfg.models.reviewer.reasoning_effort == "medium"
-    assert cfg.limits.max_total_cost_usd == 10.0
     assert cfg.notifications.method == ["console"]
+    assert cfg.backends_in_use() == ["claude_code", "codex"]
 
 
-def test_minimal_config_gets_spec_defaults(minimal_config_text: str) -> None:
+def test_minimal_config_gets_defaults(minimal_config_text: str) -> None:
     cfg = parse_config(minimal_config_text)
     assert cfg.base_branch == "main"
     assert cfg.instructions_file == "AGENTS.md"
-    assert cfg.models.planner.provider == "anthropic"
+    assert cfg.models.planner.backend == "claude_code"
     assert cfg.models.planner.model == "claude-opus-5-5"
+    assert cfg.models.planner.reasoning_effort is None  # Claude Code keeps its own default
+    assert cfg.models.coder.backend == "claude_code"
     assert cfg.models.coder.model == "claude-sonnet-5-5"
+    assert cfg.models.reviewer.backend == "codex"
     assert cfg.models.reviewer.model == "gpt-6-luna"
     assert cfg.models.reviewer.reasoning_effort == "medium"
     assert cfg.limits.max_fix_attempts_per_step == 3
     assert cfg.limits.max_review_rounds == 2
     assert cfg.limits.max_runtime_minutes == 120
-    assert cfg.limits.count_coder_cost is True
+    assert cfg.limits.max_agent_calls == 40
+    assert cfg.limits.max_total_cost_usd is None
+    assert cfg.limits.command_timeout_minutes == 20
+    assert cfg.limits.agent_timeout_minutes == 30
     assert cfg.notifications.method == ["console"]
+    assert cfg.worktree_root is None
+
+
+def test_default_worktree_root_is_a_sibling(minimal_config_text: str, tmp_path: Path) -> None:
+    repo = tmp_path / "myrepo"
+    cfg = parse_config(minimal_config_text)
+    assert cfg.resolve_worktree_root(repo) == tmp_path / "myrepo-orch-worktrees"
+
+
+def test_worktree_root_override(minimal_config_text: str, tmp_path: Path) -> None:
+    repo = tmp_path / "myrepo"
+    relative = parse_config(minimal_config_text + "worktree_root: ../wt\n")
+    assert relative.resolve_worktree_root(repo) == repo / "../wt"
+    absolute = parse_config(minimal_config_text + f"worktree_root: '{tmp_path / 'abs'}'\n")
+    assert absolute.resolve_worktree_root(repo) == tmp_path / "abs"
+
+
+def test_cost_cap_is_optional(minimal_config_text: str) -> None:
+    cfg = parse_config(minimal_config_text + "limits: {max_total_cost_usd: 5}\n")
+    assert cfg.limits.max_total_cost_usd == 5.0
 
 
 def test_commands_keep_file_order(full_config_text: str) -> None:
@@ -59,36 +85,40 @@ def test_models_are_plug_and_play() -> None:
             project_name: x
             commands: { test: "make test" }
             models:
-              planner:  { provider: openai, model: some-future-model, reasoning_effort: high }
-              coder:    { provider: anthropic, model: claude-opus-5-5 }
-              reviewer:
-                provider: anthropic
-                model: claude-fable-5-2
-                max_output_tokens: 8000
-                pricing: { input_usd_per_mtok: 1.5, output_usd_per_mtok: 7 }
+              planner:  { backend: codex, model: gpt-5.6-terra, reasoning_effort: high }
+              coder:    { backend: codex, model: some-future-model }
+              reviewer: { backend: claude_code, model: claude-opus-5-5, reasoning_effort: max }
             """
         )
     )
-    assert cfg.models.planner.provider == "openai"
+    assert cfg.models.planner.backend == "codex"
+    assert cfg.models.planner.model == "gpt-5.6-terra"
     assert cfg.models.planner.reasoning_effort == "high"
-    assert cfg.models.coder.model == "claude-opus-5-5"
-    assert cfg.models.reviewer.reasoning_effort is None  # no default for anthropic
-    assert cfg.models.reviewer.pricing is not None
-    assert cfg.models.reviewer.pricing.output_usd_per_mtok == 7
-    assert cfg.api_providers() == {"openai", "anthropic"}
+    assert cfg.models.coder.reasoning_effort == "medium"  # codex default
+    assert cfg.models.reviewer.backend == "claude_code"
+    assert cfg.models.reviewer.reasoning_effort == "max"
+    assert cfg.backends_in_use() == ["codex", "claude_code"]
 
 
-def test_openai_role_defaults_effort_to_medium() -> None:
+def test_codex_role_defaults_effort_to_medium() -> None:
     cfg = parse_config(
-        "project_name: x\ncommands: {test: t}\nmodels:\n  reviewer: {provider: openai, model: m}\n"
+        "project_name: x\ncommands: {test: t}\nmodels:\n  reviewer: {backend: codex, model: m}\n"
     )
     assert cfg.models.reviewer.reasoning_effort == "medium"
+
+
+def test_single_backend_setup() -> None:
+    cfg = parse_config(
+        "project_name: x\ncommands: {test: t}\n"
+        "models:\n  reviewer: {backend: claude_code, model: claude-opus-5-5}\n"
+    )
+    assert cfg.backends_in_use() == ["claude_code"]
 
 
 def test_only_overridden_role_changes() -> None:
     cfg = parse_config(
         "project_name: x\ncommands: {test: t}\n"
-        "models:\n  planner: {provider: anthropic, model: p}\n"
+        "models:\n  planner: {backend: claude_code, model: p}\n"
     )
     assert cfg.models.planner.model == "p"
     assert cfg.models.reviewer.model == "gpt-6-luna"
@@ -177,6 +207,10 @@ def test_duplicate_yaml_key_is_rejected() -> None:
         "{max_total_cost_usd: 0}",
         "{max_runtime_minutes: 0}",
         "{max_total_cost_usd: lots}",
+        "{max_agent_calls: 0}",
+        "{command_timeout_minutes: 0}",
+        "{agent_timeout_minutes: -5}",
+        "{count_coder_cost: true}",
     ],
 )
 def test_invalid_limits(minimal_config_text: str, limits: str) -> None:
@@ -191,19 +225,24 @@ def test_zero_retries_is_allowed(minimal_config_text: str) -> None:
     assert cfg.limits.max_fix_attempts_per_step == 0
 
 
-def test_unknown_provider_is_rejected(minimal_config_text: str) -> None:
+def test_unknown_backend_is_rejected(minimal_config_text: str) -> None:
+    with pytest.raises(ConfigError, match=r"models\.planner\.backend"):
+        parse_config(minimal_config_text + "models:\n  planner: {backend: acme, model: m}\n")
+
+
+def test_old_provider_key_is_rejected(minimal_config_text: str) -> None:
     with pytest.raises(ConfigError, match=r"models\.planner\.provider"):
-        parse_config(minimal_config_text + "models:\n  planner: {provider: acme, model: m}\n")
-
-
-def test_coder_must_run_on_claude_code(minimal_config_text: str) -> None:
-    with pytest.raises(ConfigError, match="Claude Code"):
-        parse_config(minimal_config_text + "models:\n  coder: {provider: openai, model: m}\n")
+        parse_config(
+            minimal_config_text
+            + "models:\n  planner: {backend: codex, provider: openai, model: m}\n"
+        )
 
 
 def test_empty_model_id_is_rejected(minimal_config_text: str) -> None:
     with pytest.raises(ConfigError, match=r"models\.planner\.model"):
-        parse_config(minimal_config_text + "models:\n  planner: {provider: anthropic, model: ''}\n")
+        parse_config(
+            minimal_config_text + "models:\n  planner: {backend: claude_code, model: ''}\n"
+        )
 
 
 def test_unknown_notification_method(minimal_config_text: str) -> None:

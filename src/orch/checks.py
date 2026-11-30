@@ -1,7 +1,8 @@
-"""``orch config check``: validate config and that the tools, keys and commands it needs exist."""
+"""``orch config check``: validate config and that the tools, logins and commands it needs exist."""
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from collections.abc import Sequence
@@ -10,7 +11,14 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol
 
-from orch.config import API_KEY_ENV, CONFIG_FILENAME, ConfigError, OrchestratorConfig, load_config
+from orch.config import (
+    API_KEY_ENV_VARS,
+    BACKEND_CLI,
+    CONFIG_FILENAME,
+    ConfigError,
+    OrchestratorConfig,
+    load_config,
+)
 from orch.env import DOTENV_FILENAME, Env
 
 PROBE_TIMEOUT_S = 30
@@ -58,6 +66,7 @@ class SystemProbe:
                 errors="replace",
                 timeout=PROBE_TIMEOUT_S,
                 check=False,
+                stdin=subprocess.DEVNULL,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return ProbeResult(returncode=-1, output=str(exc))
@@ -91,11 +100,15 @@ def run_checks(
 
     results += _check_git(repo_root, config, probe)
     results += _check_instructions(repo_root, config)
-    results += _check_clis(repo_root, probe)
-    results += _check_api_keys(config, env)
+    results += _check_backends(repo_root, config, probe)
+    results += _check_gh(repo_root, probe)
+    results += _check_api_keys_absent(env)
     results += _check_dotenv_hygiene(repo_root, probe)
     results += _check_commands(repo_root, config, probe)
     results += _check_notifications(config, env)
+    results.append(
+        CheckResult(Status.OK, "worktrees", str(config.resolve_worktree_root(repo_root)))
+    )
     return results
 
 
@@ -131,9 +144,7 @@ def _check_git(repo_root: Path, config: OrchestratorConfig, probe: Probe) -> lis
         else:
             out.append(
                 CheckResult(
-                    Status.FAIL,
-                    "base branch",
-                    f"{base!r} not found (it needs at least one commit)",
+                    Status.FAIL, "base branch", f"{base!r} not found (it needs at least one commit)"
                 )
             )
 
@@ -160,45 +171,90 @@ def _check_instructions(repo_root: Path, config: OrchestratorConfig) -> list[Che
     ]
 
 
-def _check_clis(repo_root: Path, probe: Probe) -> list[CheckResult]:
+def _check_backends(repo_root: Path, config: OrchestratorConfig, probe: Probe) -> list[CheckResult]:
     out: list[CheckResult] = []
+    for backend in config.backends_in_use():
+        cli = BACKEND_CLI[backend]
+        label = f"{cli} CLI"
+        path = probe.which(cli)
+        if path is None:
+            out.append(CheckResult(Status.FAIL, label, f"not found on PATH (backend {backend})"))
+            continue
+        if _is_windows_binary_in_wsl(path):
+            out.append(
+                CheckResult(
+                    Status.FAIL,
+                    label,
+                    f"{path} is the Windows copy; install the Linux one inside WSL "
+                    "(and make sure nvm/~/.local/bin are on PATH in non-interactive shells)",
+                )
+            )
+            continue
+        version = probe.run([path, "--version"], repo_root)
+        if version.returncode != 0:
+            out.append(CheckResult(Status.FAIL, label, f"`{path} --version` failed"))
+            continue
+        ver = version.output.splitlines()[0] if version.output else "?"
+        if backend == "claude_code":
+            out.append(_claude_login(probe.run([path, "auth", "status"], repo_root), label, ver))
+        else:
+            out.append(_codex_login(probe.run([path, "login", "status"], repo_root), label, ver))
+    return out
 
-    claude = probe.which("claude")
-    if claude is None:
-        out.append(
-            CheckResult(Status.FAIL, "claude CLI", "not found on PATH (needed by the coder)")
+
+def _is_windows_binary_in_wsl(path: str) -> bool:
+    """WSL appends the Windows PATH, so `codex` can resolve to /mnt/c/... which can't run."""
+    return path.startswith("/mnt/") and len(path) > 6 and path[6] == "/"
+
+
+def _claude_login(result: ProbeResult, label: str, version: str) -> CheckResult:
+    try:
+        info = json.loads(result.output)
+    except json.JSONDecodeError:
+        info = {}
+    if not isinstance(info, dict) or not info.get("loggedIn"):
+        return CheckResult(
+            Status.FAIL, label, f"{version}: not logged in (run `claude`, then /login)"
         )
-    else:
-        version = probe.run([claude, "--version"], repo_root)
-        detail = version.output.splitlines()[0] if version.output else claude
-        status = Status.OK if version.returncode == 0 else Status.FAIL
-        out.append(CheckResult(status, "claude CLI", detail))
+    method = str(info.get("authMethod", "unknown"))
+    if method != "claude.ai":
+        return CheckResult(
+            Status.WARN, label, f"{version}: logged in via {method}, not a claude.ai subscription"
+        )
+    return CheckResult(Status.OK, label, f"{version}: logged in with subscription")
 
+
+def _codex_login(result: ProbeResult, label: str, version: str) -> CheckResult:
+    text = result.output.lower()
+    if result.returncode != 0 or "not logged in" in text or "logged in" not in text:
+        return CheckResult(Status.FAIL, label, f"{version}: not logged in (run `codex login`)")
+    if "chatgpt" not in text:
+        return CheckResult(Status.WARN, label, f"{version}: logged in, but not with ChatGPT")
+    return CheckResult(Status.OK, label, f"{version}: logged in with ChatGPT")
+
+
+def _check_gh(repo_root: Path, probe: Probe) -> list[CheckResult]:
     gh = probe.which("gh")
     if gh is None:
-        out.append(
-            CheckResult(Status.FAIL, "gh CLI", "not found on PATH (needed to open pull requests)")
+        return [CheckResult(Status.FAIL, "gh CLI", "not found on PATH (needed to open PRs)")]
+    auth = probe.run([gh, "auth", "status"], repo_root)
+    if auth.returncode == 0:
+        return [CheckResult(Status.OK, "gh CLI", "authenticated")]
+    return [CheckResult(Status.FAIL, "gh CLI", "not authenticated: run `gh auth login`")]
+
+
+def _check_api_keys_absent(env: Env) -> list[CheckResult]:
+    """API keys make the CLIs bill the API. orch strips them from agents; say so."""
+    found = [f"{var} (in {env.source(var)})" for var in API_KEY_ENV_VARS if env.source(var)]
+    if not found:
+        return [CheckResult(Status.OK, "API keys", "none set: agents use your subscriptions")]
+    return [
+        CheckResult(
+            Status.WARN,
+            "API keys",
+            f"{', '.join(found)} set; orch removes them from agent environments",
         )
-    else:
-        auth = probe.run([gh, "auth", "status"], repo_root)
-        if auth.returncode == 0:
-            out.append(CheckResult(Status.OK, "gh CLI", "authenticated"))
-        else:
-            out.append(CheckResult(Status.FAIL, "gh CLI", "not authenticated: run `gh auth login`"))
-    return out
-
-
-def _check_api_keys(config: OrchestratorConfig, env: Env) -> list[CheckResult]:
-    out: list[CheckResult] = []
-    for provider in sorted(config.api_providers()):
-        var = API_KEY_ENV[provider]
-        source = env.source(var)
-        if source is None:
-            out.append(CheckResult(Status.FAIL, var, f"not set (needed for {provider})"))
-        else:
-            # Never print the value, only where it came from.
-            out.append(CheckResult(Status.OK, var, f"set (from {source})"))
-    return out
+    ]
 
 
 def _check_dotenv_hygiene(repo_root: Path, probe: Probe) -> list[CheckResult]:
