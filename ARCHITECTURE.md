@@ -9,7 +9,9 @@ Everything runs **on your machine, on your subscriptions**: Claude Code (Claude 
 Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call billing.
 
 > **Status legend:** ✅ built · 🚧 next milestones · 💡 planned after v1.
-> Built so far: milestones 1–2 (config, `orch config check`, git worktrees, command runner).
+> Built so far: milestones 1–3 (config, `orch config check`, git worktrees, command runner,
+> Claude/Codex backends, planner, run state, `orch run --plan-only`).
+
 
 ---
 
@@ -66,14 +68,17 @@ Three ideas carry the whole design:
 | `proc.py` | Runs a child process: no shell, log file, timeout, kills the whole process tree. | ✅ |
 | `tests_runner.py` | Runs the configured commands in order, stops at first failure, trims output. | ✅ |
 | `truncation.py` | Shrinks long output: keeps head, failure lines with context, and tail. | ✅ |
-| `backends/` | `claude_code` and `codex` adapters behind one `AgentBackend` interface. | 🚧 M3 |
-| `roles/planner.py` | Task + repo summary + rules → structured plan (JSON schema). | 🚧 M3 |
+| `backends/` | `claude_code` and `codex` adapters behind one `AgentBackend` interface. | ✅ read-only · edit mode M4 |
+| `repo_context.py` | Bounded repo summary for the planner; secrets excluded, content delimited. | ✅ |
+| `plan.py` | Plan model + strict JSON schema, validation, protected-path check, `plan.md`. | ✅ |
+| `roles/base.py` | `AgentCaller`: budget check before and usage record after every call. | ✅ |
+| `roles/planner.py` | Task + repo summary + rules → validated plan (one retry). | ✅ |
 | `roles/coder.py` | Implements one step in the worktree; fixes test failures. | 🚧 M4 |
 | `roles/reviewer.py` | Diff + test results + plan → structured review (JSON schema). | 🚧 M5 |
-| `loop.py` | The state machine (section 3). | 🚧 M3–M6 |
-| `state.py` | `state.json` per run; every transition is saved before it's acted on. | 🚧 M3 |
+| `loop.py` | The state machine (section 3). | ✅ plan-only · rest M4–M6 |
+| `state.py` | `state.json`, `calls.jsonl`, `cost.json` per run; atomic writes. | ✅ |
 | `gate.py` + `notify/` | Decision prompts, `decisions.md`, notification channels. | 🚧 M6 |
-| `budget.py` | Runtime, agent-call and (optional) notional-cost caps. | 🚧 M6 |
+| `budget.py` | Agent-call and (optional) notional-cost caps ✅; runtime cap M6. | ✅ partly |
 
 ### Role interfaces (from the spec)
 
@@ -113,10 +118,10 @@ mode = "read_only" (planner, reviewer)  |  "edit" (coder)
 1. **Init** ✅: load and validate config; refuse if tracked files have uncommitted changes;
    create branch `orch/<task-slug>-<YYYYmmdd-HHMMSS>` in a new worktree beside the repo.
    Your checkout is never switched or modified.
-2. **Plan** 🚧: one fresh planner session (read-only) gets the task, `AGENTS.md`, a file tree
+2. **Plan** ✅: one fresh planner session (read-only) gets the task, `AGENTS.md`, a file tree
    and key config files. It must answer in a JSON schema: ordered steps (goal, files likely
    touched, acceptance criteria, `depends_on`) and `open_questions`.
-3. **Plan gate** 🚧: if there are open questions, or a step's files match `protected_paths`,
+3. **Plan gate** (check ✅, asking you 🚧 M6): if there are open questions, or a step's files match `protected_paths`,
    orch asks you, with concrete options. Otherwise it continues without asking.
 4. **Each step** 🚧:
    a. a fresh coder session (edit mode) gets the plan, this step, and the diff so far;
@@ -144,11 +149,11 @@ Both CLIs were checked on this machine (Claude Code 2.1.332, Codex 0.172):
 
 | | Claude Code (`claude_code`) | Codex (`codex`) |
 |---|---|---|
-| Command | `claude -p --model <m> --output-format json` | `codex exec -m <m> -c model_reasoning_effort=<e>` |
+| Command (prompt on stdin) | `claude -p --model <m> --output-format json` | `codex exec --json -m <m> -c model_reasoning_effort=<e> -` |
 | Structured output | `--json-schema '<schema>'` → `structured_output` | `--output-schema file.json -o last.json` |
-| Read-only roles | restricted tools (no edit/write/bash) | `--sandbox read-only` |
-| Coder role | edit tools, limited to the worktree | `--sandbox workspace-write` |
-| Continue a session | `--resume <session_id>` | `codex exec resume <id>` |
+| Read-only roles ✅ | `--tools Read,Glob,Grep --permission-mode dontAsk` | `--sandbox read-only` |
+| Coder role (M4) | edit tools, limited to the worktree | `--sandbox workspace-write` |
+| Continue a session | `--resume <session_id>` | `codex exec resume <id>` (M4) |
 | Usage info | tokens, `total_cost_usd` (notional on Pro) | tokens used |
 | Login | `claude` → `/login` (claude.ai) | `codex login` (ChatGPT) |
 
@@ -303,7 +308,9 @@ notifications:
 | Secrets redacted from all output | `logging_utils.redact` ✅ |
 | Protected paths always include `orchestrator.yaml` + `AGENTS.md` | `config.py` ✅ |
 | Commands run without a shell, with timeouts | `proc.py` ✅ |
-| Limits enforced in code | `budget.py` 🚧 |
+| Limits enforced in code | `budget.py` + `roles/base.AgentCaller` ✅ (runtime cap 🚧) |
+| Target repo's `.claude` hooks / MCP servers not loaded | `backends/claude_code.py` ✅ |
+| Repo content can't break out of its data delimiters | `repo_context.py` ✅ |
 | Never merge | there is no merge code path |
 
 ## 12. Milestones
@@ -312,8 +319,8 @@ notifications:
 |---|---|---|
 | 1 | Skeleton: packaging, CLI, config, `orch config check` | ✅ |
 | 2 | Git worktrees + command runner with output trimming | ✅ |
-| 3 | Backends + planner, structured plan, `orch run --plan-only` | 🚧 next |
-| 4 | Coder + fix loop, commits | 🚧 |
+| 3 | Backends + planner, structured plan, `orch run --plan-only` | ✅ |
+| 4 | Coder + fix loop, commits | 🚧 next |
 | 5 | Reviewer + review loop | 🚧 |
 | 6 | Decision gate, resume, limits, notifications, PR creation | 🚧 |
 | 7 | Polish: README, `orch init` templates (from claude-kit) | 🚧 |

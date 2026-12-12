@@ -25,9 +25,7 @@ def test_no_args_shows_help() -> None:
     "argv",
     [
         ["init"],
-        ["run", "add a button"],
-        ["run", "--plan-only", "add a button"],
-        ["run", "--dry-run", "add a button"],
+        ["run", "add a button"],  # full loop: milestone 4 (--plan-only works, see test_loop_*)
         ["resume", "abc123"],
         ["status"],
         ["status", "abc123"],

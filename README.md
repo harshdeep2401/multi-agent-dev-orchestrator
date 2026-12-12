@@ -14,8 +14,8 @@
 How it all fits together: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 Design decisions beyond the spec: [`DECISIONS.md`](DECISIONS.md).
 
-> Status: **milestones 1–2 done.** `orch config check` works; git worktrees and the command
-> runner are built and tested. `orch run` arrives in milestones 3–6.
+> Status: **milestones 1–3 done.** `orch config check` and `orch run --plan-only` work.
+> The full `orch run` (coding, review, PR) arrives in milestones 4–6.
 
 ## Setup (WSL2 on Windows, or Linux/macOS)
 

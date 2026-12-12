@@ -76,11 +76,14 @@ model call is faked), `scripts/check.py`.
 
 ## State (as of 2026-11-30)
 
-- Done: milestones 1–2 (config + `orch config check`; git worktrees, command runner, output
-  trimming). 190 tests green; real-CLI smoke test passed in WSL.
-- Next: milestone 3: `backends/` (claude_code, codex), planner with JSON-schema plan,
-  `state.py`, `orch run --plan-only`.
-- Nothing committed yet: the user reviews and commits.
+- Done: milestones 1–3. M3 = read-only `claude_code`/`codex` backends, repo summary, planner
+  (validated JSON plan, one retry), run state in `.orch/runs/<id>/`, `orch run --plan-only`.
+  289 tests green; real plan-only runs with Opus and gpt-6-luna succeeded on
+  `~/code/orch-demo-todo` (a demo repo kept for testing milestone 4).
+- Next: milestone 4: coder (edit mode for both backends: verify flags first), step loop with
+  test-fix retries (continue the step's session), protected-path check on changed files,
+  commits on the orch/ branch in the run's worktree.
+- Milestones 1–2 are committed; milestone 3 is not yet.
 
 ## Definition of done for a milestone
 

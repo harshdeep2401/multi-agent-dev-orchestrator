@@ -6,6 +6,7 @@ file (not memory) so huge outputs are safe and the log can be followed live (`ta
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import signal
@@ -15,6 +16,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 # After a timeout: polite stop, then this long before a hard kill.
 KILL_GRACE_S = 5.0
@@ -82,10 +84,13 @@ def run_process(
     timeout_s: float,
     log_path: Path,
     stdin_text: str | None = None,
+    stderr_path: Path | None = None,
 ) -> ProcResult:
     """Run ``argv`` in ``cwd``; stdout and stderr go (interleaved) to ``log_path``.
 
-    Raises CommandNotFoundError if the program doesn't exist. Never raises on a non-zero exit.
+    With ``stderr_path``, stderr goes there instead (agents print machine-readable JSON on
+    stdout and warnings on stderr). Raises CommandNotFoundError if the program doesn't exist.
+    Never raises on a non-zero exit.
     """
     if not argv:
         raise ValueError("empty argv")
@@ -95,14 +100,19 @@ def run_process(
 
     start = time.monotonic()
     timed_out = False
-    with log_path.open("wb") as log:
+    with contextlib.ExitStack() as stack:
+        log = stack.enter_context(log_path.open("wb"))
+        err: IO[bytes] | int = subprocess.STDOUT
+        if stderr_path is not None:
+            stderr_path.parent.mkdir(parents=True, exist_ok=True)
+            err = stack.enter_context(stderr_path.open("wb"))
         proc = subprocess.Popen(
             full_argv,
             cwd=cwd,
             env=dict(env),
             stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
             stdout=log,
-            stderr=subprocess.STDOUT,
+            stderr=err,
             **_popen_kwargs(),  # type: ignore[call-overload]
         )
         try:

@@ -9,6 +9,9 @@ import typer
 
 from orch import __version__
 from orch.checks import Status, find_repo_root, has_failures, run_checks
+from orch.config import ConfigError, load_config
+from orch.loop import run_plan_only
+from orch.state import RunStore
 
 app = typer.Typer(
     name="orch",
@@ -32,6 +35,10 @@ RepoOption = Annotated[
 ]
 
 _STATUS_LABEL = {Status.OK: "[ok]  ", Status.WARN: "[warn]", Status.FAIL: "[FAIL]"}
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}" + ("" if n == 1 else "s")
 
 
 def _not_implemented(command: str, milestone: int) -> NoReturn:
@@ -75,7 +82,38 @@ def run(
     repo: RepoOption = Path("."),
 ) -> None:
     """Run the full loop for TASK: plan, code, test, review, open a PR."""
-    _not_implemented("run", 3 if (plan_only or dry_run) else 4)
+    if not (plan_only or dry_run):
+        _not_implemented("run (full loop)", 4)
+    root = find_repo_root(repo)
+    try:
+        config = load_config(root)
+    except ConfigError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+    if not task.strip():
+        typer.echo("The task is empty.", err=True)
+        raise typer.Exit(code=1)
+
+    outcome = run_plan_only(root, task, echo=typer.echo, config=config)
+    run_dir = RunStore(root).run_dir(outcome.state.run_id)
+    if outcome.plan is None:
+        typer.echo(f"orch: planning failed: {outcome.error}", err=True)
+        typer.echo(f"orch: logs in {run_dir / 'logs'}", err=True)
+        raise typer.Exit(code=1)
+
+    plan = outcome.plan
+    typer.echo(
+        f"orch: plan ready: {_count(len(plan.steps), 'step')}, "
+        f"{_count(len(plan.open_questions), 'open question')}"
+    )
+    for step in plan.steps:
+        flag = "  [protected paths]" if step.id in outcome.protected else ""
+        typer.echo(f"  {step.id}. {step.title}{flag}")
+    for n, question in enumerate(plan.open_questions, 1):
+        typer.echo(f"  ? {n}. {question.question} (recommended: {question.recommendation})")
+    if outcome.needs_decision:
+        typer.echo("orch: this plan needs your decision before coding (asked from milestone 6).")
+    typer.echo(f"orch: full plan: {run_dir / 'plan.md'}")
 
 
 @app.command()
