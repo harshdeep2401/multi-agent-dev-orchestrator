@@ -43,7 +43,9 @@ class ProcResult:
 def resolve_executable(program: str, cwd: Path, env: Mapping[str, str]) -> str:
     """Full path of ``program``: relative paths are resolved against ``cwd``, names via PATH."""
     if "/" in program or "\\" in program:
-        candidate = (cwd / program).resolve()
+        # Absolute, but symlinks are not followed: a virtualenv's python is a link, and run
+        # through its target it would lose the environment's packages.
+        candidate = (cwd / program).absolute()
         for path in (candidate, *_windows_variants(candidate)):
             if path.is_file():
                 return str(path)

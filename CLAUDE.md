@@ -86,9 +86,8 @@ model call is faked), `scripts/check.py`.
 
 - Done: milestones 1–5, committed and pushed to GitHub (public; history was cleaned of private
   details before the first push). CI was green on Linux (3.11, 3.13), macOS and Windows.
-- Done: milestone 6 (coder, fix loop, confinement, `fast` tier), committed, not yet pushed.
-  Checked on Windows only.
-- Done: milestone 7 (full tier, GPU lock, reviewer and review loop). Checked on Windows only.
+- Done: milestone 6 (coder, fix loop, confinement, `fast` tier) and milestone 7 (full tier, GPU
+  lock, reviewer and review loop), pushed.
 - Public repo: keep personal details and private project names out of files and commits. This
   clone commits with the GitHub no-reply address.
 - **Claude Code only for now** (#49): new work targets `claude_code`; the Codex backend stays as

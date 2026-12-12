@@ -5,8 +5,8 @@ with the next handoff when milestone 8 ends.
 
 ## Where things stand
 
-- Milestones 1–5 are pushed with green CI. Milestones 6 and 7 are committed, not pushed, and
-  have not been run on Linux or macOS (CI will after the push).
+- Milestones 1–7 are pushed. CI runs them on Linux, macOS and Windows: confirm the latest run
+  is green (`gh run list --limit 1`) before building on it.
 - Works today: `orch config check`, `orch run --plan-only`, and `orch run`: plan, code each step,
   `fast` tier, fix, commit on an `orch/` branch, `full` tier, review and review fixes. Nothing is
   pushed.

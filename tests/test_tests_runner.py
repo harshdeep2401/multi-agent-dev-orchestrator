@@ -219,6 +219,15 @@ def test_read_log_large_file_keeps_head_and_tail(tmp_path: Path) -> None:
     assert "skipped" in text
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="creating symlinks needs extra rights")
+def test_resolve_executable_keeps_symlinks(tmp_path: Path) -> None:
+    target = tmp_path / "base-python"
+    target.write_text("", encoding="utf-8")
+    link = tmp_path / "venv-python"
+    link.symlink_to(target)
+    assert resolve_executable("./venv-python", tmp_path, os.environ) == str(link)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="PATHEXT lookup is Windows-only")
 def test_resolve_executable_finds_cmd_shim(tmp_path: Path) -> None:
     shim = tmp_path / "node_modules" / ".bin" / "tsc.cmd"
