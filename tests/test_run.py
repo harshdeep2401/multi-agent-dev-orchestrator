@@ -20,7 +20,16 @@ from orch.loop import RunOutcome, run_task
 from orch.state import RunStore
 
 from .conftest import git, needs_git, py_cmd
-from .fakes import VALID_PLAN, FakeBackend, Responder, factory_for, fails, returns_plan, writes
+from .fakes import (
+    VALID_PLAN,
+    FakeBackend,
+    Responder,
+    factory_for,
+    fails,
+    returns_plan,
+    reviews,
+    writes,
+)
 
 pytestmark = needs_git
 
@@ -86,6 +95,7 @@ def test_two_steps_are_tested_and_committed(repo: Path) -> None:
         returns_plan(plan_of(2)),
         writes({"app.txt": "good"}, message="feat: add app"),
         writes({"more.txt": "x"}, message="test: cover app", delete=("old.txt",)),
+        reviews(),
     )
     head = git(repo, "rev-parse", "HEAD")
     outcome, lines = run(repo, backend)
@@ -100,7 +110,7 @@ def test_two_steps_are_tested_and_committed(repo: Path) -> None:
     assert git(repo, "status", "--porcelain") == ""
     assert not (repo / "app.txt").exists()
 
-    planner, first, second = backend.requests
+    planner, first, second, _ = backend.requests
     assert planner.mode == "read_only"
     assert planner.workdir == worktree(outcome)
     assert (first.mode, second.mode) == ("edit", "edit")
@@ -115,7 +125,10 @@ def test_two_steps_are_tested_and_committed(repo: Path) -> None:
 
 def test_failure_goes_back_to_the_same_session(repo: Path) -> None:
     backend = FakeBackend(
-        returns_plan(plan_of()), writes({"app.txt": "bad"}), writes({"app.txt": "good"})
+        returns_plan(plan_of()),
+        writes({"app.txt": "bad"}),
+        writes({"app.txt": "good"}),
+        reviews(),
     )
     outcome, _ = run(repo, backend)
 
@@ -143,7 +156,9 @@ def test_retries_run_out_and_nothing_is_committed(git_repo: Path) -> None:
 
 
 def test_failed_coder_call_counts_as_an_attempt(repo: Path) -> None:
-    backend = FakeBackend(returns_plan(plan_of()), fails("timed out"), writes({"app.txt": "good"}))
+    backend = FakeBackend(
+        returns_plan(plan_of()), fails("timed out"), writes({"app.txt": "good"}), reviews()
+    )
     outcome, _ = run(repo, backend)
     assert outcome.ok, outcome.reason
     retry = backend.requests[2]
@@ -180,6 +195,7 @@ def test_risky_deletions_are_refused(repo: Path, target: str) -> None:
         returns_plan(plan_of()),
         writes(files, delete=(target,)),
         writes({}),
+        reviews(),
     )
     outcome, _ = run(repo, backend)
     assert "deletions were refused" in backend.requests[2].prompt
@@ -201,6 +217,7 @@ def test_deleting_a_file_already_gone_is_not_a_failure(repo: Path) -> None:
         returns_plan(plan_of()),
         writes({"app.txt": "bad"}, delete=("old.txt",)),
         writes({"app.txt": "good"}, delete=("old.txt",)),
+        reviews(),
     )
     outcome, _ = run(repo, backend)
     assert outcome.ok, outcome.reason
@@ -216,7 +233,10 @@ def test_secrets_reach_tests_only_and_are_masked(
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-must-not-pass")
     monkeypatch.setenv("ORCH_NTFY_TOPIC", "topic-must-not-pass")
     backend = FakeBackend(
-        returns_plan(plan_of()), writes({"app.txt": "bad"}), writes({"app.txt": "good"})
+        returns_plan(plan_of()),
+        writes({"app.txt": "bad"}),
+        writes({"app.txt": "good"}),
+        reviews(),
     )
     factory = factory_for(backend)
     outcome = run_task(repo, "t", echo=lambda _: None, clock=lambda: NOW, backend_factory=factory)
@@ -338,7 +358,9 @@ def test_step_with_no_changes_is_done_without_a_commit(git_repo: Path) -> None:
     ],
 )
 def test_commit_messages_are_cleaned(repo: Path, proposed: str, expected: str) -> None:
-    backend = FakeBackend(returns_plan(plan_of()), writes({"app.txt": "good"}, message=proposed))
+    backend = FakeBackend(
+        returns_plan(plan_of()), writes({"app.txt": "good"}, message=proposed), reviews()
+    )
     outcome, _ = run(repo, backend)
     assert log_of(repo, outcome) == [expected]
     assert outcome.state.branch
@@ -347,12 +369,16 @@ def test_commit_messages_are_cleaned(repo: Path, proposed: str, expected: str) -
 
 
 def test_cli_run(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    backend = FakeBackend(returns_plan(plan_of()), writes({"app.txt": "good"}))
+    backend = FakeBackend(
+        returns_plan(plan_of()), writes({"app.txt": "good"}), reviews("approve", "Naming")
+    )
     monkeypatch.setattr(orch.loop, "make_backend", factory_for(backend))
     result = CliRunner().invoke(app, ["run", "add app", "--repo", str(repo)])
     assert result.exit_code == 0, result.output
     assert "orch: done: 1 commit on orch/add-app-" in result.output
-    assert "review, push and PR" in result.output
+    assert "review: approved after 1 round" in result.output
+    assert "[minor] Naming app.txt:1" in result.output
+    assert "not done: push and PR" in result.output
 
 
 def test_cli_run_stopped(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

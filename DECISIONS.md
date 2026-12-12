@@ -127,3 +127,19 @@ Checked against Claude Code 2.1.346 with real calls in throwaway folders.
 81. **Commit messages:** only the first line of the coder's message is used, so trailers can't get in. If it isn't a clean Conventional Commit (≤ 72 characters, no attribution wording), orch writes `feat: <step title>`. `git commit` runs with API keys and notification secrets removed, since repo hooks run then.
 82. **A failed coder call (timeout, error, invalid answer) counts as an attempt.** The next attempt resumes the same session if there is one.
 83. **The default reviewer is Claude Code `claude-opus-5-5`** (user's decision; replaces the Codex `gpt-6-luna` default of #13 and spec §1). Codex is out of scope (#49), and its backend is not confined on Windows. A repo can still name `codex` for the reviewer. To be revisited when Codex is back.
+
+## Milestone 7: full tier and reviewer loop (2026-12-12)
+
+84. **`max_review_rounds` counts fix rounds,** like `max_fix_attempts_per_step`: with N there are up to N+1 reviews, and 0 means review once and stop if changes are requested.
+85. **Fixes after the steps are their own work and commit.** A failed full tier or a review starts a new coder session (retries resume it), must pass `fast` and then `full` again, and is committed separately. A full-tier failure allows `max_fix_attempts_per_step` sessions (all are fixes); a review fix allows one more, like a step. Fallback subjects: `fix: make the full test tier pass`, `fix: address review comments`.
+86. **All of a review's issues go to the coder,** minor ones included, once it requests changes. Minor issues on an approval are only reported.
+87. **A review must be consistent:** `request_changes` needs an issue and `approve` can't carry a blocker, unless it asks for a decision. Otherwise it is retried once, like a plan; then the run is `failed`.
+88. **`needs_human_decision` uses the planner's question shape** (question, options, recommendation, why), so the milestone 9 gate handles both alike. It stops the run even with `approve`.
+89. **A run that committed nothing runs neither the full tier nor a review.**
+90. **The reviewer's diff is capped at 100,000 characters by leaving out whole files,** which are named so it can read them.
+91. **The review is masked as it is parsed,** because the reviewer can read files the tests left in the worktree.
+92. **The GPU lock is one file in the user's state folder** (`%LOCALAPPDATA%\orch\gpu.lock`): machine-wide for the user `orch` runs as. Waiting for it is bounded by the run's remaining time.
+93. **A repo may still name `codex` as reviewer in a full run** (user's decision). It is not confined on Windows; testing and confining it is future work, together with the rest of #49.
+94. **The planner must be able to take any project document as input** (user's requirement for milestone 8): technical specs, tech stack, feature list, product scope, research notes. Plans are written from these and from conversations with an AI.
+95. **`orch` also drafts plan files** (`orch plan new`) from the project's documents, for the user to review, edit and commit (user's decision; goes beyond spec §1, where plans are written in chat). Part of milestone 8.
+96. **The standard doc structure and plan format are `claude-kit/doc-structure.md`** (agreed by the user). Only the plan file has a fixed format; this is what spec §7.3 asked to agree.

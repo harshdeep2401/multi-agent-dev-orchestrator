@@ -109,6 +109,29 @@ def write_fake_cli(directory: Path, name: str, script: str) -> list[str]:
     return [sys.executable, str(path)]
 
 
+def reviews(
+    verdict: str = "approve",
+    *issues: str,
+    severity: str = "",
+    questions: tuple[str, ...] = (),
+) -> Responder:
+    """A reviewer answering ``verdict``, with one issue per title in ``issues``."""
+    level = severity or ("minor" if verdict == "approve" else "major")
+    answer = {
+        "summary": "reviewed",
+        "verdict": verdict,
+        "issues": [
+            {"severity": level, "file": "app.txt", "line": 1, "title": t, "detail": f"{t}: fix it"}
+            for t in issues
+        ],
+        "needs_human_decision": [
+            {"question": q, "options": ["a", "b"], "recommendation": "a", "why": "w"}
+            for q in questions
+        ],
+    }
+    return lambda req: agent_result(req, structured=answer)
+
+
 def writes(
     files: Mapping[str, str],
     *,

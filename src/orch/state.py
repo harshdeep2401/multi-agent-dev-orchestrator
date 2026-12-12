@@ -27,6 +27,7 @@ Phase = Literal[
     "planned",
     "coding",
     "testing",
+    "reviewing",
     "waiting_decision",
     "paused_usage_limit",
     "failed",
@@ -44,14 +45,25 @@ class HistoryEntry(BaseModel):
     note: str = ""
 
 
-class StepState(BaseModel):
-    id: int
-    title: str
-    status: Literal["pending", "running", "done"] = "pending"
+class WorkState(BaseModel):
+    """What the coder has done on one piece of work, ending (if it passes) in one commit."""
+
     # Coder sessions used so far (first implementation plus fixes).
     attempts: int = 0
     session_id: str | None = None
     commit: str | None = None
+
+
+class StepState(WorkState):
+    id: int
+    title: str
+    status: Literal["pending", "running", "done"] = "pending"
+
+
+class FixState(WorkState):
+    """A fix after all steps: for the full tier or for a review round."""
+
+    name: str
 
 
 class RunState(BaseModel):
@@ -72,6 +84,12 @@ class RunState(BaseModel):
     reported_cost_usd: float = 0.0
     error: str | None = None
     steps: list[StepState] = Field(default_factory=list)
+    fixes: list[FixState] = Field(default_factory=list)
+    # Test tier -> one line per command of its last run.
+    checks: dict[str, str] = Field(default_factory=dict)
+    # Reviews done, and the last one's verdict.
+    review_rounds: int = 0
+    verdict: str | None = None
     # Ports assigned to this run for test commands: variable name -> port.
     ports: dict[str, int] = Field(default_factory=dict)
     history: list[HistoryEntry] = Field(default_factory=list)

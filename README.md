@@ -16,9 +16,9 @@ How it all fits together: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 Design decisions beyond the spec: [`DECISIONS.md`](DECISIONS.md).
 Where the next milestone starts: [`HANDOFF.md`](HANDOFF.md).
 
-> Status: **milestones 1–6 done.** `orch run` plans, codes, tests and commits on an `orch/…`
-> branch, and `orch config check` and `--plan-only` work. Review, push and the PR arrive in
-> milestones 7–9, so check the branch and push it yourself.
+> Status: **milestones 1–7 done.** `orch run` plans, codes, tests, reviews and commits on an
+> `orch/…` branch, and `orch config check` and `--plan-only` work. Push and the PR arrive in
+> milestone 9, so check the branch and push it yourself.
 
 ## Setup (Windows 10/11 native; Linux also works)
 
@@ -72,6 +72,10 @@ project_name: my-app
 tests:
   fast:
     commands: ["npm ci", "npm test"]   # run after every step; no shell
+  full:                                # optional: once after all steps, before the review
+    commands: ["npm run e2e"]
+    gpu: false                         # true: one GPU run at a time on this machine
+  manual: ["Check the main flow on a phone"]   # never run; reported as not done
 secrets_for_tests: [DATABASE_URL]      # optional; values from this repo's .env
 ```
 

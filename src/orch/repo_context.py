@@ -52,7 +52,9 @@ _TEMPLATE_SUFFIX = re.compile(r"\.(example|sample|template|dist)$", re.IGNORECAS
 
 # Every delimiter tag orch wraps repo content in.
 _DELIMITERS = re.compile(
-    r"<(/?)\s*(repo_context|file_list|file|project_rules|diff|command_output)\b", re.IGNORECASE
+    r"<(/?)\s*(repo_context|file_list|file|project_rules|diff|command_output|test_results"
+    r"|review_issues)\b",
+    re.IGNORECASE,
 )
 
 

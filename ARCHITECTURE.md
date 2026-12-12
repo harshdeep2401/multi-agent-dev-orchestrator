@@ -9,9 +9,10 @@ Everything runs **on your machine, on your subscriptions**: Claude Code (Claude 
 Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call billing.
 
 > **Status legend:** ✅ built · 🚧 next milestones · 💡 planned after v1.
-> Built so far: milestones 1–6 (config, `orch config check`, git worktrees, command runner,
+> Built so far: milestones 1–7 (config, `orch config check`, git worktrees, command runner,
 > Claude/Codex backends, planner, run state, Windows native support, named accounts, user
-> config, usage ledger, coder, fix loop, confinement, `fast` test tier, commits).
+> config, usage ledger, coder, fix loop, confinement, test tiers, GPU lock, reviewer, review
+> loop, commits).
 >
 > **Spec v2 (`ORCHESTRATOR_SPEC_V2.md`) is the source of truth.** Parts marked 🚧 below are
 > not built yet.
@@ -81,8 +82,11 @@ Three ideas carry the whole design:
 | `roles/planner.py` | Task + repo summary + rules → validated plan (one retry). | ✅ |
 | `roles/coder.py` | Implements one step in the worktree; fixes test failures; commit subject. | ✅ |
 | `workspace.py` | Test secrets and ports, the test environment, deletions for the coder, protected-change and secret checks before a commit. | ✅ |
-| `roles/reviewer.py` | Diff + test results + plan → structured review (JSON schema). | 🚧 M7 |
-| `loop.py` | The state machine (section 3). | ✅ plan, steps, commit · review and PR M7–M9 |
+| `roles/reviewer.py` | Task + plan + test results + diff + rules → structured review (JSON schema, one retry), masked. | ✅ |
+| `loop.py` | The state machine (section 3): plan, gate, review loop. | ✅ · PR M9 |
+| `work.py` | The coder's work: each step, full-tier fixes, review fixes; runs the tiers, guards, commits. | ✅ |
+| `context.py` | What a run's phases share: state, limits, account environments. | ✅ |
+| `gpu.py` | Machine-wide lock for `gpu: true` tiers. | ✅ |
 | `state.py` | `state.json`, `calls.jsonl`, `cost.json` per run; atomic writes. | ✅ |
 | `gate.py` + `notify/` | Decision prompts, `decisions.md`, notification channels. | 🚧 M9 |
 | `budget.py` | Agent-call, runtime and (optional) notional-cost caps. | ✅ |
@@ -93,7 +97,7 @@ Three ideas carry the whole design:
 Planner.plan(task, repo_context)        -> Plan
 Coder.implement(step, plan, workdir)    -> CoderResult
 TestRunner.run(commands, workdir)       -> TestResult        ✅
-Reviewer.review(diff, test_result, plan)-> Review
+Reviewer.review(prompt)                  -> Review     ✅
 DecisionGate.ask(question, options)     -> Answer
 ```
 
@@ -112,7 +116,7 @@ mode = "read_only" (planner, reviewer)  |  "edit" (coder)
 ## 3. A run, step by step
 
 ```
- INIT ──► PLAN ──► PLAN GATE ──► STEP 1 ──► STEP 2 … ──► REVIEW ──► FINISH
+ INIT ──► PLAN ──► PLAN GATE ──► STEP 1 ──► STEP 2 … ──► FULL TIER ──► REVIEW ──► FINISH
                       │            │  ▲                    │  ▲         │
                       ▼            ▼  │ fix (≤ N tries)    ▼  │         ▼
                    ask you       TESTS                  changes?      push +
@@ -142,14 +146,19 @@ mode = "read_only" (planner, reviewer)  |  "edit" (coder)
    e. retries used up → the run stops and you're told why. It never loops forever.
 
    A run that needs you (open questions, protected paths, retries used up, a limit) stops in
-   `waiting_decision` with its worktree kept; asking you is milestone 9. The `full` tier is
-   milestone 7.
-5. **Review** 🚧: a fresh reviewer session (read-only) gets the full diff, test summary and
-   plan; answers in a JSON schema: `verdict`, issues (severity, file, line), and
-   `needs_human_decision` flags.
-6. **Review loop** 🚧: on `request_changes`, the coder fixes, tests re-run, a *new* reviewer
-   session re-reviews, up to `max_review_rounds`. Human-decision flags go to the gate.
-7. **Finish** 🚧: push the branch ✅ (guarded), open a PR with plan, test summary, review
+   `waiting_decision` with its worktree kept; asking you is milestone 9.
+5. **Full tier** ✅ (if configured): once, after all steps. On failure a *new* coder session
+   gets the output, fixes (resumed, up to `max_fix_attempts_per_step`), and must pass `fast`
+   then `full` before its commit.
+6. **Review** ✅: a fresh reviewer session (read-only, in the worktree) gets the task, plan,
+   test summaries, project rules and the run's whole diff (above ~100k characters, whole files
+   are left out and named, for it to read). It answers in a JSON schema: `verdict`, issues
+   (severity, file, line) and `needs_human_decision`; saved to `review.json`.
+7. **Review loop** ✅: on `request_changes`, a new coder session fixes all listed issues, both
+   tiers must pass again, the fix is committed and a *new* reviewer session re-reviews.
+   `max_review_rounds` is the number of such fix rounds; after that the run stops. Any
+   `needs_human_decision` stops it too. A run that committed nothing is not reviewed.
+8. **Finish** 🚧: push the branch ✅ (guarded), open a PR with plan, test summary, review
    summary and your decisions. Never merge.
 
 Every transition is written to `state.json` first, so that `orch resume <run-id>` (milestone
@@ -193,8 +202,8 @@ Rules for every agent process:
 
 ### Fresh chats and context size
 
-- One **new session per role call**: plan, each step, each review round. A step only sees
-  the plan, its own goal and the current diff, so context stays small.
+- One **new session per piece of work**: plan, each step, each review, each fix after the
+  steps. A step only sees the plan, its own goal and the current diff, so context stays small.
 - **Fix retries continue the step's session**, so the coder remembers what it tried.
 - 💡 When a session's reported tokens pass a threshold, orch asks it for a short handoff note
   and continues in a new session with that note.
@@ -242,7 +251,10 @@ Detach with `Ctrl+b d`; the run continues. `tmux attach` brings it back.
 
 - Commands come from the test tiers in `orchestrator.yaml`, in **file order**, split with POSIX
   `shlex` and run **without a shell** (no pipes or `&&`; write `bash -c "…"` if you need them).
-  The `fast` tier runs after every step; `full` 🚧 M7; `manual` items are never run.
+  The `fast` tier runs after every step, `full` once after all steps; `manual` items are never
+  run, only reported (to you and to the reviewer).
+- A tier with `gpu: true` holds a machine-wide lock while it runs (`<state dir>/gpu.lock`).
+  Waiting for it counts against `max_runtime_minutes`, not the tier's timeout.
 - Stop at the **first failure**; later commands are reported as skipped.
 - Each command: stdin closed, stdout+stderr in its own log file, `CI=1` +
   `PYTHONDONTWRITEBYTECODE=1`. The tier's `timeout_minutes` covers all its commands together.
@@ -275,7 +287,7 @@ A limit stops the run with its state saved (asking you is 🚧 M9).
 | Limit | Default |
 |---|---|
 | `max_fix_attempts_per_step` | 3 |
-| `max_review_rounds` | 2 (🚧 M7) |
+| `max_review_rounds` | 2 (fix rounds after a review) |
 | `max_runtime_minutes` | 240 |
 | `max_agent_calls` | 200 |
 | `max_notional_cost_usd` | off |
@@ -294,6 +306,7 @@ A limit stops the run with its state saved (asking you is 🚧 M9).
     └── runs/<run-id>/
         ├── state.json             phase, attempts, counters, history
         ├── plan.json
+        ├── review.json            one entry per review round
         ├── calls.jsonl            one line per agent call, with its account
         ├── cost.json              tokens / notional cost
         └── logs/                  agent sessions and every command run
@@ -320,7 +333,7 @@ roles:                      # backend + model + effort + account, per role
 
 tests:
   fast: { commands: ["npm run lint", "npm test"], timeout_minutes: 15 }   # after every step
-  full: { commands: ["npm run e2e"] }                                      # milestone 7
+  full: { commands: ["npm run e2e"], gpu: false }                          # once, before review
   manual: ["Check the main flow on a phone"]
 
 secrets_for_tests: [DATABASE_URL]   # names; values come from your checkout's .env
@@ -372,8 +385,8 @@ It also takes `repos`, `concurrency`, `telegram`, `ntfy`, `usage_limit` and `ret
 | 4 | Windows port: develop on Windows; executable resolution, process-tree kill, Git Bash check, worktree git settings, long-path/Defender warnings, locked-file retries; WSL checks removed or Linux-only; suite green on Windows and Linux | ✅ |
 | 5 | Accounts and user config: user-level `config.yaml`, role `account`, `CLAUDE_CONFIG_DIR`/`CODEX_HOME` pass-through, per-account usage ledger, login checks | ✅ (Claude accounts; Codex accounts deferred) |
 | 6 | Coder, fix loop, confinement, tiers: edit mode, worktree confinement on Windows, `fast` tier, secrets for tests, ports, protected-path check on changed files, commits | ✅ |
-| 7 | Full tier and reviewer loop: `full` tier, GPU lock, review against the instructions file, review loop, `manual` list | 🚧 next |
-| 8 | Plan phases and write-back: plan-file format (proposed, then agreed), `--plan --phase`, `orch plan check`, write-back commit | 🚧 |
+| 7 | Full tier and reviewer loop: `full` tier, GPU lock, review against the instructions file, review loop, `manual` list | ✅ |
+| 8 | Plan phases and write-back: plan-file format (proposed, then agreed), `--plan --phase`, `orch plan check`, write-back commit | 🚧 next |
 | 9 | Decision gate, Telegram, PR: gate, notifier channels, bot commands (except queue), resume, limits, push gate, PR body | 🚧 |
 | 10 | Service, queue, concurrency: `orch serve`, boot start, editable queue, slots per Claude account, usage-limit pause/resume, account-fallback prompt | 🚧 |
 | 11 | Polish: README (Windows setup, Telegram bot, account logins), `orch init` templates, examples | 🚧 |

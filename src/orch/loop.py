@@ -1,7 +1,7 @@
-"""The run state machine: INIT -> PLAN -> plan gate -> STEPS (code, fast tier, commit).
+"""The run state machine: INIT -> PLAN -> plan gate -> STEPS -> full tier -> REVIEW.
 
-The full tier and review loop arrive in milestone 7; asking you at the gate, resume and the PR
-in milestone 9. Until then a run that needs you stops with its state saved.
+The work on each step is in ``work.py``. Asking you at the gate, resume and the PR arrive in
+milestone 9; until then a run that needs you stops with its state saved.
 """
 
 from __future__ import annotations
@@ -11,34 +11,23 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from orch.accounts import Account, agent_environ, resolve_accounts, stripped_env_vars
+from orch.accounts import Account, resolve_accounts
 from orch.backends import BackendFactory, make_backend
-from orch.budget import BudgetExceededError, remaining_runtime_s
-from orch.config import ConfigError, OrchestratorConfig, RoleConfig, load_config, named_commands
-from orch.env import child_environ
-from orch.git_ops import Git, GitError, GuardrailError, Worktree, create_worktree
+from orch.budget import BudgetExceededError
+from orch.config import ConfigError, OrchestratorConfig, RoleConfig, load_config
+from orch.context import Echo, RunContext, StopRun
+from orch.git_ops import Git, GitError, GuardrailError, create_worktree
 from orch.ledger import UsageLedger
 from orch.logging_utils import redact
-from orch.plan import Plan, PlanStep, protected_hits_in_plan, render_markdown
-from orch.repo_context import build_repo_context, is_secret_path
-from orch.roles.base import AgentCaller, UsageLimitError
-from orch.roles.coder import Coder, commit_subject
+from orch.plan import Plan, protected_hits_in_plan, render_markdown
+from orch.repo_context import build_repo_context
+from orch.roles.base import UsageLimitError
 from orch.roles.planner import Planner, PlannerError
+from orch.roles.reviewer import Review, Reviewer, ReviewerError
 from orch.state import Phase, RunState, RunStore, StepState, atomic_write_json, atomic_write_text
-from orch.tests_runner import SubprocessTestRunner
 from orch.user_config import UserConfig, load_user_config
-from orch.workspace import (
-    assign_ports,
-    command_environ,
-    delete_files,
-    files_containing,
-    protected_changes,
-    read_test_secrets,
-    redaction_values,
-)
-
-# Console output: one line per phase (spec §12). Tests pass a list's append.
-Echo = Callable[[str], None]
+from orch.work import Work
+from orch.workspace import assign_ports, read_test_secrets, redaction_values
 
 
 @dataclass
@@ -62,8 +51,10 @@ class PlanOutcome:
 class RunOutcome:
     state: RunState
     plan: Plan | None = None
-    # Why the run stopped before finishing; None when every step is committed.
+    # Why the run stopped before finishing; None when the work is committed and approved.
     reason: str | None = None
+    # The last review, if the run got that far.
+    review: Review | None = None
 
     @property
     def ok(self) -> bool:
@@ -71,72 +62,33 @@ class RunOutcome:
 
     @property
     def commits(self) -> list[str]:
-        return [s.commit for s in self.state.steps if s.commit]
+        return [w.commit for w in [*self.state.steps, *self.state.fixes] if w.commit]
 
 
-class _Stop(Exception):
-    """The run needs the user: stop, keeping everything."""
-
-
-@dataclass
-class _Run:
-    """What one run's phases share."""
-
-    store: RunStore
-    state: RunState
-    config: OrchestratorConfig
-    user: UserConfig
-    ledger: UsageLedger
-    clock: Callable[[], datetime]
-    backend_factory: BackendFactory
-    echo: Echo
-
-    def move(self, phase: Phase, note: str) -> None:
-        self.store.transition(self.state, phase, note, self.clock())
-
-    def caller(self, account: Account) -> AgentCaller:
-        return AgentCaller(
-            store=self.store,
-            state=self.state,
-            limits=self.config.limits,
-            clock=self.clock,
-            ledger=self.ledger,
-            account=account.name,
-        )
-
-    def time_left(self, cap_minutes: int) -> float:
-        """Seconds for the next agent call or test run. Raises when the run is out of time."""
-        left = remaining_runtime_s(self.state, self.config.limits, self.clock())
-        return min(left, cap_minutes * 60)
-
-    def agent_env(self, account: Account) -> dict[str, str]:
-        hidden = [*self.config.secrets_for_tests, *self.config.ports_for_tests]
-        return agent_environ(self.user, account, also_remove=hidden)
-
-    def plan(self, task: str, account: Account, workdir: Path) -> PlanOutcome:
-        """One planner call (plus retry) in ``workdir``; writes plan.json and plan.md."""
-        role: RoleConfig = self.config.roles.planner
-        planner = Planner(
-            backend=self.backend_factory(role.backend, self.agent_env(account)),
-            role=role,
-            caller=self.caller(account),
-            config=self.config,
-            workdir=workdir,
-            log_dir=self.store.logs_dir(self.state.run_id),
-            timeout_s=self.time_left(self.config.limits.agent_timeout_minutes),
-        )
-        self.move("planning", f"{role.backend}/{role.model}")
-        self.echo(f"orch: planning with {role.backend} / {role.model} ({account.name}) ...")
-        plan = planner.plan(task, build_repo_context(workdir, self.config.instructions_file))
-        protected = protected_hits_in_plan(plan, self.config.effective_protected_paths)
-        run_dir = self.store.run_dir(self.state.run_id)
-        atomic_write_json(run_dir / "plan.json", plan.model_dump(mode="json"))
-        atomic_write_text(run_dir / "plan.md", render_markdown(plan, protected))
-        note = f"{len(plan.steps)} steps, {len(plan.open_questions)} open questions"
-        if protected:
-            note += f", protected paths in steps {sorted(protected)}"
-        self.move("planned", note)
-        return PlanOutcome(self.state, plan=plan, protected=protected)
+def _plan(run: RunContext, task: str, account: Account, workdir: Path) -> PlanOutcome:
+    """One planner call (plus retry) in ``workdir``; writes plan.json and plan.md."""
+    role: RoleConfig = run.config.roles.planner
+    planner = Planner(
+        backend=run.backend_factory(role.backend, run.agent_env(account)),
+        role=role,
+        caller=run.caller(account),
+        config=run.config,
+        workdir=workdir,
+        log_dir=run.store.logs_dir(run.state.run_id),
+        timeout_s=run.time_left(run.config.limits.agent_timeout_minutes),
+    )
+    run.move("planning", f"{role.backend}/{role.model}")
+    run.echo(f"orch: planning with {role.backend} / {role.model} ({account.name}) ...")
+    plan = planner.plan(task, build_repo_context(workdir, run.config.instructions_file))
+    protected = protected_hits_in_plan(plan, run.config.effective_protected_paths)
+    run_dir = run.store.run_dir(run.state.run_id)
+    atomic_write_json(run_dir / "plan.json", plan.model_dump(mode="json"))
+    atomic_write_text(run_dir / "plan.md", render_markdown(plan, protected))
+    note = f"{len(plan.steps)} steps, {len(plan.open_questions)} open questions"
+    if protected:
+        note += f", protected paths in steps {sorted(protected)}"
+    run.move("planned", note)
+    return PlanOutcome(run.state, plan=plan, protected=protected)
 
 
 def run_plan_only(
@@ -158,7 +110,7 @@ def run_plan_only(
     store = RunStore(repo_root)
     state = store.create(task, base_branch=config.base_branch, now=clock(), plan_only=True)
     echo(f"orch: run {state.run_id} (plan only)")
-    run = _Run(
+    run = RunContext(
         store,
         state,
         config,
@@ -169,7 +121,7 @@ def run_plan_only(
         echo,
     )
     try:
-        return run.plan(task, account, repo_root)
+        return _plan(run, task, account, repo_root)
     except UsageLimitError as exc:
         run.move("paused_usage_limit", str(exc))
         return PlanOutcome(state, error=f"usage limit reached: {exc}")
@@ -208,7 +160,7 @@ def run_task(
     store = RunStore(repo_root)
     state = store.create(task, base_branch=config.base_branch, now=clock(), plan_only=False)
     echo(f"orch: run {state.run_id}")
-    run = _Run(
+    run = RunContext(
         store,
         state,
         config,
@@ -242,7 +194,7 @@ def run_task(
         store.save(state)
         echo(f"orch: branch {worktree.branch} in {worktree.path}")
 
-        planned = run.plan(task, accounts["planner"], worktree.path)
+        planned = _plan(run, task, accounts["planner"], worktree.path)
         outcome.plan = plan = planned.plan
         if plan is None:  # plan() raises instead; this is for the type checker
             return stop("failed", "the planner returned no plan")
@@ -251,16 +203,71 @@ def run_task(
 
         state.steps = [StepState(id=s.id, title=s.title) for s in plan.steps]
         store.save(state)
-        _Steps(run, task, plan, worktree, accounts["coder"], secrets).run_all()
+        work = Work(run, task, plan, worktree, accounts["coder"], secrets)
+        work.run_steps()
+        if outcome.commits:  # with nothing committed there is nothing to test or review
+            work.run_full()
+            _review(run, work, outcome, accounts["reviewer"])
     except UsageLimitError as exc:
         return stop("paused_usage_limit", f"usage limit reached: {exc}")
-    except (_Stop, BudgetExceededError) as exc:
+    except (StopRun, BudgetExceededError) as exc:
         return stop("waiting_decision", str(exc))
-    except (PlannerError, GitError, GuardrailError, OSError) as exc:
+    except (PlannerError, ReviewerError, GitError, GuardrailError, OSError) as exc:
         return stop("failed", str(exc))
 
     run.move("done", f"{len(outcome.commits)} commits on {state.branch}")
     return outcome
+
+
+def _review(run: RunContext, work: Work, outcome: RunOutcome, account: Account) -> None:
+    """Review, fix and re-review until approved. Raises StopRun when the user is needed."""
+    role = run.config.roles.reviewer
+    reviewer = Reviewer(
+        backend=run.backend_factory(role.backend, run.agent_env(account)),
+        role=role,
+        caller=run.caller(account),
+        config=run.config,
+        workdir=work.worktree.path,
+        log_dir=run.store.logs_dir(run.state.run_id),
+        secrets=work.masked,
+    )
+    history: list[dict[str, object]] = []
+    fix_rounds = run.config.limits.max_review_rounds
+    for round_no in range(1, fix_rounds + 2):
+        run.move("reviewing", f"round {round_no}, {role.backend}/{role.model}")
+        run.echo(f"orch: reviewing with {role.backend} / {role.model} (round {round_no}) ...")
+        prompt = reviewer.build_prompt(
+            work.task, work.plan, work.diff(), run.state.checks, work.rules
+        )
+        review = reviewer.review(
+            prompt,
+            round_no=round_no,
+            timeout_s=run.time_left(run.config.limits.agent_timeout_minutes),
+        )
+        outcome.review = review
+        history.append({"round": round_no, **review.model_dump(mode="json")})
+        atomic_write_json(run.store.path(run.state.run_id, "review.json"), history)
+        run.state.review_rounds = round_no
+        run.state.verdict = review.verdict
+        run.store.save(run.state)
+        run.echo(f"orch: review: {review.verdict}, {len(review.issues)} issue(s)")
+        if review.needs_human_decision:
+            questions = "; ".join(q.question for q in review.needs_human_decision)
+            raise StopRun(f"the reviewer needs your decision: {questions}")
+        if review.verdict == "approve":
+            return
+        if round_no <= fix_rounds:
+            work.fix_review(_render_issues(review), round_no)
+    titles = "; ".join(i.title for i in review.issues)
+    raise StopRun(f"the reviewer still requests changes after {fix_rounds} fix round(s): {titles}")
+
+
+def _render_issues(review: Review) -> str:
+    lines = [review.summary, ""]
+    for n, issue in enumerate(review.issues, 1):
+        where = f" ({issue.where()})" if issue.file else ""
+        lines.append(f"{n}. [{issue.severity}] {issue.title}{where}\n   {issue.detail}")
+    return "\n".join(lines)
 
 
 def _plan_gate_reason(planned: PlanOutcome) -> str:
@@ -274,139 +281,3 @@ def _plan_gate_reason(planned: PlanOutcome) -> str:
         files = sorted({f for hits in planned.protected.values() for f, _ in hits})
         reasons.append(f"the plan would change protected paths ({', '.join(files)})")
     return "; ".join(reasons)
-
-
-class _Steps:
-    """Carry out the plan's steps: code, run the fast tier, fix, commit."""
-
-    def __init__(
-        self,
-        run: _Run,
-        task: str,
-        plan: Plan,
-        worktree: Worktree,
-        account: Account,
-        secrets: dict[str, str],
-    ) -> None:
-        self.ctx = run
-        self.task = task
-        self.plan = plan
-        self.worktree = worktree
-        self.masked = redaction_values(secrets)
-        config = run.config
-        # Commit hooks run with this: no API keys for them either.
-        self.git = Git(worktree.path, env=child_environ(stripped_env_vars(run.user)), worktree=True)
-        self.coder = Coder(
-            backend=run.backend_factory(config.roles.coder.backend, run.agent_env(account)),
-            role=config.roles.coder,
-            caller=run.caller(account),
-            config=config,
-            workdir=worktree.path,
-            log_dir=run.store.logs_dir(run.state.run_id),
-        )
-        self.command_env = command_environ(run.user, secrets, run.state.ports)
-        # The committed rules, as the coder's worktree has them.
-        self.rules = build_repo_context(
-            worktree.path, config.instructions_file
-        ).render_instructions()
-
-    def run_all(self) -> None:
-        for step, record in zip(self.plan.steps, self.ctx.state.steps, strict=True):
-            record.status = "running"
-            self._run_step(step, record)
-            record.status = "done"
-            self.ctx.store.save(self.ctx.state)
-
-    def _run_step(self, step: PlanStep, record: StepState) -> None:
-        limits = self.ctx.config.limits
-        total = len(self.plan.steps)
-        attempts = limits.max_fix_attempts_per_step + 1
-        start = self.git.rev("HEAD")
-        diff = redact(self.git.diff(self.worktree.base_sha), self.masked)
-        prompt = self.coder.build_prompt(self.task, self.plan, step, diff, self.rules)
-        feedback: str | None = None
-        for attempt in range(1, attempts + 1):
-            verb = "coding" if attempt == 1 else f"fixing (attempt {attempt}/{attempts})"
-            self.ctx.move("coding", f"step {step.id}, attempt {attempt}")
-            self.ctx.echo(f"orch: step {step.id}/{total} {verb}: {step.title}")
-            if feedback is None:
-                text = prompt
-            elif record.session_id:
-                text = self.coder.fix_prompt(feedback)
-            else:  # no session to continue: start again with everything
-                text = f"{prompt}\n{self.coder.fix_prompt(feedback)}"
-            record.attempts = attempt
-            result = self.coder.run(
-                text,
-                label=f"step{step.id}-coder-{attempt}",
-                timeout_s=self.ctx.time_left(limits.agent_timeout_minutes),
-                resume=record.session_id,
-            )
-            record.session_id = result.session_id or record.session_id
-            self.ctx.store.save(self.ctx.state)
-            self._guard_protected(start, step)
-            if result.output is None:
-                self.ctx.echo(
-                    f"orch: the coder call failed: {redact(str(result.error), self.masked)}"
-                )
-                feedback = redact(f"The call failed: {result.error}", self.masked)
-                continue
-            deletion = delete_files(self.worktree.path, result.output.delete_files, self.ctx.config)
-            if deletion.refused:
-                self.ctx.echo(f"orch: refused to delete {'; '.join(deletion.refused)}")
-                feedback = "These deletions were refused:\n" + "\n".join(deletion.refused)
-                continue
-            feedback = self._test(step, attempt)
-            # The tests run the new code, so look again at what changed.
-            self._guard_protected(start, step)
-            if feedback is None:
-                self._commit(start, step, record, result.output.commit_message)
-                return
-        raise _Stop(
-            f"step {step.id} still fails after {attempts} attempt(s); nothing of it was "
-            f"committed. Last problem: {(feedback or '').splitlines()[0]}"
-        )
-
-    def _test(self, step: PlanStep, attempt: int) -> str | None:
-        """Run the fast tier. None if it passed, else what the coder should see."""
-        fast = self.ctx.config.tests.fast
-        self.ctx.move("testing", f"step {step.id}, attempt {attempt}")
-        runner = SubprocessTestRunner(
-            env=self.command_env,
-            log_dir=self.ctx.store.logs_dir(self.ctx.state.run_id),
-            timeout_s=self.ctx.time_left(fast.timeout_minutes),
-            secrets=self.masked,
-        )
-        result = runner.run(
-            named_commands("fast", fast),
-            self.worktree.path,
-            label=f"step{step.id}-attempt{attempt}-",
-        )
-        failed = result.failed
-        if failed is None:
-            self.ctx.echo(f"orch: fast tier passed ({len(result.outcomes)} command(s))")
-            return None
-        self.ctx.echo(f"orch: fast tier: `{failed.command}` {failed.status_word()}")
-        return redact(result.feedback(), self.masked)
-
-    def _guard_protected(self, since: str, step: PlanStep) -> None:
-        hits = protected_changes(self.git, since, self.ctx.config)
-        if hits:
-            shown = ", ".join(f"{path} (matches {pattern})" for path, pattern in hits.items())
-            raise _Stop(f"step {step.id} changed protected paths: {shown}; nothing was committed")
-
-    def _commit(self, since: str, step: PlanStep, record: StepState, proposed: str) -> None:
-        changed = self.git.changed_files(since)
-        unsafe = [p for p in changed if is_secret_path(p)]
-        unsafe += files_containing(self.worktree.path, changed, self.masked)
-        if unsafe:
-            raise _Stop(
-                f"step {step.id} would commit secrets ({', '.join(sorted(set(unsafe)))}); "
-                "nothing was committed"
-            )
-        subject = redact(commit_subject(proposed, step.title), self.masked)
-        record.commit = self.git.commit_all(subject, self.ctx.config.base_branch)
-        if record.commit:
-            self.ctx.echo(f"orch: committed {record.commit[:8]} {subject}")
-        else:
-            self.ctx.echo(f"orch: step {step.id} needed no changes")

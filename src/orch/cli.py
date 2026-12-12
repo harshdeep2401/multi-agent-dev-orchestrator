@@ -11,7 +11,8 @@ from orch import __version__
 from orch.checks import Status, find_repo_root, has_failures, run_checks
 from orch.config import ConfigError, OrchestratorConfig, load_config
 from orch.git_ops import GitError
-from orch.loop import run_plan_only, run_task
+from orch.loop import RunOutcome, run_plan_only, run_task
+from orch.roles.reviewer import Review
 from orch.state import RunStore
 
 app = typer.Typer(
@@ -85,9 +86,9 @@ def run(
     ] = False,
     repo: RepoOption = Path("."),
 ) -> None:
-    """Plan TASK, then code and test it step by step on a new orch/ branch.
+    """Plan TASK, then code, test and review it on a new orch/ branch.
 
-    Review and the PR are not built yet: nothing is pushed.
+    The PR is not built yet: nothing is pushed.
     """
     root = find_repo_root(repo)
     try:
@@ -138,12 +139,7 @@ def _full_run(root: Path, task: str, config: OrchestratorConfig) -> None:
     run_dir = RunStore(root).run_dir(state.run_id)
     if not outcome.ok:
         typer.echo(f"orch: stopped ({state.phase}): {outcome.reason}", err=True)
-        if outcome.plan is not None:
-            for n, question in enumerate(outcome.plan.open_questions, 1):
-                typer.echo(f"  ? {n}. {question.question}", err=True)
-                for option in question.options:
-                    typer.echo(f"       - {option}", err=True)
-                typer.echo(f"       recommended: {question.recommendation}", err=True)
+        _show_what_is_open(outcome)
         if state.worktree:
             typer.echo(f"orch: worktree kept: {state.worktree} ({state.branch})", err=True)
         typer.echo(f"orch: logs in {run_dir}", err=True)
@@ -154,11 +150,33 @@ def _full_run(root: Path, task: str, config: OrchestratorConfig) -> None:
         f"({_count(state.agent_calls, 'agent call')})"
     )
     typer.echo(f"orch: worktree: {state.worktree}")
-    typer.echo("orch: not done: review, push and PR (not built yet); check the branch yourself.")
-    if config.tests.full is not None:
-        typer.echo("orch: not done: the full test tier (not built yet).")
+    if outcome.review is None:
+        typer.echo("orch: nothing was committed, so there was nothing to review.")
+    else:
+        typer.echo(f"orch: review: approved after {_count(state.review_rounds, 'round')}")
+        _show_issues(outcome.review)
+    typer.echo("orch: not done: push and PR (not built yet); check the branch yourself.")
     for item in config.tests.manual:
         typer.echo(f"orch: not done (manual): {item}")
+
+
+def _show_issues(review: Review, *, err: bool = False) -> None:
+    for issue in review.issues:
+        typer.echo(f"  - [{issue.severity}] {issue.title} {issue.where()}".rstrip(), err=err)
+
+
+def _show_what_is_open(outcome: RunOutcome) -> None:
+    """The questions and review issues behind a stopped run."""
+    questions = list(outcome.plan.open_questions) if outcome.plan else []
+    if outcome.review is not None:
+        questions += outcome.review.needs_human_decision
+        if outcome.review.verdict == "request_changes":
+            _show_issues(outcome.review, err=True)
+    for n, question in enumerate(questions, 1):
+        typer.echo(f"  ? {n}. {question.question}", err=True)
+        for option in question.options:
+            typer.echo(f"       - {option}", err=True)
+        typer.echo(f"       recommended: {question.recommendation}", err=True)
 
 
 @app.command()

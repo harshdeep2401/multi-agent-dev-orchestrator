@@ -161,7 +161,7 @@ class FastTierConfig(TierConfig):
 
 class FullTierConfig(TierConfig):
     timeout_minutes: int = Field(default=60, gt=0)
-    # Takes a machine-wide lock (milestone 7).
+    # Takes the machine-wide GPU lock.
     gpu: bool = False
 
 
