@@ -2,7 +2,8 @@
 
 ``queued`` holds what waits its turn, in the order it will be tried. ``active`` holds what
 ``orch serve`` has started and not finished: such a run keeps its slot, also while it waits
-for you or for a usage limit. Any orch process may edit the file (CLI, Telegram, serve).
+for you or for a usage limit, but not while only the push question is open. Any orch process
+may edit the file (CLI, Telegram, serve).
 """
 
 from __future__ import annotations
@@ -28,8 +29,10 @@ from orch.status import phase_of
 from orch.user_config import ConcurrencyConfig, UserConfig, user_state_dir
 
 LOCK_TIMEOUT_S = 30
-# A run in one of these is over and holds no slot.
+# A run in one of these is over.
 FINISHED_PHASES = ("done", "failed", "cancelled", "ready_not_pushed")
+# These hold no slot: a run at the push question has no model call left to make.
+SLOT_FREE_PHASES = (*FINISHED_PHASES, "waiting_push")
 
 
 class Job(BaseModel):
@@ -44,9 +47,13 @@ class Job(BaseModel):
     phase: str | None = None
     docs: list[str] = Field(default_factory=list)
     added_at: datetime
+    # Why the last try to start it failed; it stays queued and is tried again.
+    blocked: str | None = None
     # Resume by itself after a usage limit (DECISIONS.md #46).
     auto_resume: bool = True
     # ---- once started
+    # Its place in the queue, to return to if it can't start.
+    queued_at: int = 0
     run_id: str | None = None
     # The Claude accounts whose slot it holds.
     accounts: list[str] = Field(default_factory=list)
@@ -161,15 +168,29 @@ class JobStore:
             for job in board.active:
                 if job.id == job_id:
                     job.run_id = run_id
+                    job.blocked = None
 
     def start(self, job_id: str, accounts: Sequence[str]) -> Job:
         """Move a queued job to the active ones."""
         with self.edit() as board:
             job = self._queued(board, job_id)
+            job.queued_at = board.queued.index(job)
             board.queued.remove(job)
             job.accounts = list(accounts)
             board.active.append(job)
             return job
+
+    def block(self, job_id: str, why: str) -> None:
+        """It couldn't start: keep it queued, where it was, with the reason."""
+        with self.edit() as board:
+            job = board.find(job_id)
+            if job is None:
+                return
+            if job in board.active:
+                board.active.remove(job)
+                board.queued.insert(min(job.queued_at, len(board.queued)), job)
+                job.accounts, job.failures = [], 0
+            job.blocked = why
 
     def drop(self, job_id: str) -> None:
         with self.edit() as board:
@@ -234,7 +255,7 @@ class Holder:
 
 
 def holders(board: Board, user: UserConfig) -> list[Holder]:
-    """Started jobs that aren't over, and runs you started by hand that are working now."""
+    """The runs that take a slot: started jobs, and runs you started by hand that work now."""
     found: list[Holder] = []
     taken: set[tuple[Path, str]] = set()
     for job in board.active:
@@ -242,7 +263,7 @@ def holders(board: Board, user: UserConfig) -> list[Holder]:
         if job.run_id is not None:
             taken.add((repo.resolve(), job.run_id))
             try:
-                if RunStore(repo).load(job.run_id).phase in FINISHED_PHASES:
+                if RunStore(repo).load(job.run_id).phase in SLOT_FREE_PHASES:
                     continue
             except StateError:
                 continue
@@ -265,7 +286,7 @@ def _working(store: RunStore, run_id: str) -> bool:
         state = store.load(run_id)
     except StateError:
         return False
-    live = (*ACTIVE_PHASES, "waiting_decision", "waiting_push")
+    live = (*ACTIVE_PHASES, "waiting_decision")
     return not state.plan_only and state.phase in live and store.is_busy(run_id)
 
 
@@ -324,6 +345,8 @@ def describe(board: Board, user: UserConfig, paused: Mapping[str, datetime]) -> 
         except ConfigError as exc:
             reason = str(exc).splitlines()[0][:200]
         why = f"waits: {reason}" if reason else "starts next"
+        if job.blocked:
+            why = f"could not start: {job.blocked}"
         note = "" if job.auto_resume else "  (no auto-resume)"
         lines.append(f"{position}. {job.id}  {job.repo_name}  {job.label()}  [{why}]{note}")
     return lines or ["the queue is empty"]

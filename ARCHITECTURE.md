@@ -357,12 +357,14 @@ Channels are set up in the user config; their secrets are read from environment 
   over, and `queue list` says why: usage limit, repo busy, account busy, or the total cap.
 - **Slots:** per repo, per Claude account and in total. Codex accounts take no slot. A started
   run keeps its slot while it waits for you or for a usage limit, until it ends or you cancel
-  it. A run you started by hand counts while a process is working on it.
+  it. At the push question it holds none: there is no model call left to make. A run you started
+  by hand counts while a process is working on it.
 - **Each run is a child process**, so a crash or cancel touches only that run. `run.lock` says
   whether it is alive, also across a restart of the service.
 - **On start** the service asks waiting questions again and resumes interrupted runs. A job that
   fails three times without progress is given up and you are told. A job that can't start (dirty
-  checkout, phase not ready) is removed with the reason.
+  checkout, phase not ready, broken config) stays queued with the reason and is tried every
+  minute; you are told once per reason.
 - **Stopping** kills the runs' process trees. State is saved before every action, so they
   continue at the next start.
 - **Usage limits:** the run that hits one notes the account in `limits.json` and sends one
@@ -495,7 +497,7 @@ are not yet cleaned up).
 | 8 | Plan phases and write-back: plan-file format, `--plan --phase`, `orch plan check`, `orch plan new`, documents, write-back commit | ✅ |
 | 9 | Decision gate, Telegram, PR: gate, notifier channels, bot commands (except queue), resume, limits, push gate, PR body | ✅ |
 | 10 | Service, queue, concurrency: `orch serve`, boot start, editable queue, slots per Claude account, usage-limit pause/resume, account-fallback prompt | ✅ (boot task documented, not yet registered) |
-| 11 | Polish: README (Windows setup, Telegram bot, account logins), `orch init` templates, examples | 🚧 next |
+| 11 | Polish: README (Windows setup, Telegram bot, account logins), `orch init` templates, examples, `orch cleanup` (#140) | 🚧 next |
 
 **Later (not in v2)** 💡: codebase graph for the planner (off by default), `wsl` test runner,
 context handoff at a token threshold, live view of coder/reviewer logs, more notification

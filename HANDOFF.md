@@ -5,28 +5,22 @@ with the next handoff when milestone 11 ends.
 
 ## Where things stand
 
-- Milestones 1–9 are pushed with CI green. Milestone 10: confirm with `git status` and
-  `gh run list --limit 1` that it is committed and CI is green on all platforms. It adds child
-  processes, locks and process-tree kills that have only run on Windows.
+- Milestones 1–10 are pushed with CI green. After that, two queue changes (#138, #139): confirm
+  with `git status` and `gh run list --limit 1` that they are committed and CI is green.
 - Works today: `orch queue add` / `/task` / `/phase`, `orch serve` running the queue with slots,
   usage-limit pause and auto-resume, account fallback on your yes. `orch bot` is gone.
 
-## Milestone 11 scope (spec §15)
+## Milestone 11 scope (spec §15, plus #140)
 
 README (Windows setup: Git Bash, long paths, Defender exclusion, boot task, Telegram bot setup,
-account logins), `orch init` templates, examples.
+account logins), `orch init` templates, examples. `orch cleanup` with
+`retention.keep_finished_runs_days` (spec §12): a dry run unless asked to delete.
 
 Already there: the README has the accounts, service, Telegram and boot-task sections; check them
 against what a new user needs. `orch init` is a stub in `cli.py`.
 
 ## Open for the user (don't decide alone)
 
-- Should a run waiting for the push answer keep its slot? It does (spec §11.3 asks to raise
-  this): with `push: ask`, the next task of that repo waits until you answer.
-- A queued item that can't start (uncommitted changes in the checkout) is removed with a
-  message. Keep it waiting instead?
-- `retention.keep_finished_runs_days` and `orch cleanup` (spec §12) belong to no milestone.
-  Cleaning deletes run folders and worktrees.
 - A missing test secret still stops a run before it starts instead of asking (#124).
 
 ## Not verified

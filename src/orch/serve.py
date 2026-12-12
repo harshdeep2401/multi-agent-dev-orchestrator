@@ -246,9 +246,13 @@ class Service:
     def _spawn(self, job: Job) -> None:
         if (wait := self.not_before.get(job.id)) is not None and self.clock() < wait:
             return
-        what = f"run {job.run_id}" if job.run_id else job.label()
-        self.echo(f"orch: {job.id}: {'resuming' if job.run_id else 'starting'} {what}")
-        self.children[job.id] = self.spawn(job.id, service_dir() / "logs" / f"{job.id}.log")
+        log_path = service_dir() / "logs" / f"{job.id}.log"
+        if job.blocked:  # tried every minute: don't say so, or let its log grow, each time
+            log_path.unlink(missing_ok=True)
+        else:
+            what = f"run {job.run_id}" if job.run_id else job.label()
+            self.echo(f"orch: {job.id}: {'resuming' if job.run_id else 'starting'} {what}")
+        self.children[job.id] = self.spawn(job.id, log_path)
         self.reask.discard(job.id)
 
     def _state(self, job: Job) -> RunState | None:
@@ -282,10 +286,11 @@ class Service:
 
     def _ended(self, job: Job, code: int) -> None:
         state = self._state(job)
-        if state is None:
+        if job.run_id is None:
+            self._blocked(job, self._last_line(job))
+        elif state is None:
             self._drop(job)
-            why = self._last_line(job)
-            self._tell(job, f"could not start and was removed from the queue: {why}")
+            self._tell(job, "its run folder is gone, so it was removed")
         elif state.phase in FINISHED_PHASES:
             self._drop(job)
         elif state.phase in ACTIVE_PHASES or code == 1:  # crashed, or couldn't resume
@@ -303,6 +308,17 @@ class Service:
         else:  # waiting for you, or for a usage limit
             job.failures = 0
             self.jobs.update(job)
+
+    def _blocked(self, job: Job, why: str) -> None:
+        """It couldn't start: keep it queued, try again soon, and say so once per reason."""
+        self.jobs.block(job.id, why)
+        self.not_before[job.id] = self.clock() + RETRY_AFTER_FAILURE
+        if why != job.blocked:
+            self._tell(
+                job,
+                f"could not start: {why}\nIt stays in the queue and is tried again every minute. "
+                f"To drop it: /remove {job.id} or `orch queue remove {job.id}`",
+            )
 
     def _last_line(self, job: Job) -> str:
         try:
@@ -358,11 +374,16 @@ class Service:
         running = Counter(
             account
             for other in self.jobs.read().active
-            if other.id != job.id and other.id in self.children
+            if other.id != job.id and other.id in self.children and not self._at_push(other)
             for account in other.accounts
         )
         limit = self.user.concurrency.max_runs_per_claude_account
         return any(running[account] >= limit for account in job.accounts)
+
+    def _at_push(self, job: Job) -> bool:
+        """Only the push question is open, so it holds no slot."""
+        state = self._state(job)
+        return state is not None and state.phase == "waiting_push"
 
     def _fallback(self, job: Job, paused: dict[str, datetime]) -> None:
         """Ask once whether to go on with the repo's fallback account; take the answer."""
@@ -426,11 +447,12 @@ class Service:
         paused = self.limits.paused(self.clock())
         for job in board.queued:
             repo = Path(job.repo)
+            if (wait := self.not_before.get(job.id)) is not None and self.clock() < wait:
+                continue
             try:
                 accounts = claude_accounts(repo, self.user)
             except ConfigError as exc:
-                self._drop(job)
-                self._tell(job, f"removed from the queue: {str(exc)[:500]}")
+                self._blocked(job, " ".join(str(exc).split())[:500])
                 continue
             if waiting_reason(repo, accounts, taken, self.user.concurrency, paused):
                 continue

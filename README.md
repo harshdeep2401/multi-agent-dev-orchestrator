@@ -108,7 +108,10 @@ orch serve                                       # Ctrl+C stops it; runs continu
 ```
 
 - One run per repo, one per Claude account, two in total (`concurrency` in your user config).
-  A run waiting for you or for a usage limit keeps its place until you answer or cancel it.
+  A run waiting for your decision or for a usage limit keeps its place until it goes on or you
+  cancel it. One waiting only for your yes to push doesn't.
+- A queued item that can't start (uncommitted changes, a phase not ready) stays in the queue
+  and is tried again every minute. `orch queue list` says why.
 - A usage limit pauses every run on that account. It is tried again after
   `usage_limit.retry_interval_minutes` (30).
 - With `fallback_account: <name>` in a repo's `orchestrator.yaml`, you are asked on Telegram

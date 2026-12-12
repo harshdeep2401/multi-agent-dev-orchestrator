@@ -20,7 +20,7 @@ import orch.loop
 from orch.bot import Commands
 from orch.cli import app
 from orch.config import ConfigError
-from orch.jobs import Holder, JobStore, new_job, waiting_reason
+from orch.jobs import Holder, Job, JobStore, new_job, waiting_reason
 from orch.loop import cancel_run, resume_run, run_task
 from orch.notify import Notifier
 from orch.notify.telegram import Inbox, TelegramClient
@@ -290,18 +290,77 @@ def test_an_interrupted_run_is_resumed(repo: Path, monkeypatch: pytest.MonkeyPat
 
 
 @needs_git
-def test_a_job_that_cannot_start_is_reported_and_removed(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_job_that_cannot_start_stays_queued(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     harness = Harness(monkeypatch)
-    harness.agents()
-    add(repo)
+    harness.agents(*good_run(), *good_run())
+    first, second = add(repo, "one"), add(repo, "two")
+    readme = (repo / "README.md").read_bytes()
     (repo / "README.md").write_bytes(b"changed\n")  # uncommitted: a run is refused
-    harness.ticks(2)
+    harness.ticks(6)
 
-    assert (queued(), active()) == ([], [])
+    assert (queued(), active()) == ([first, second], [])
     assert runs(repo) == []
-    assert any("could not start" in t and "uncommitted" in t.lower() for t in harness.told)
+    assert harness.started == [first, second]  # not tried again and again
+    listed = Commands(load_user_config(), lambda _: None)("/queue")
+    assert listed is not None and "could not start: uncommitted" in listed[0]
+
+    harness.later += timedelta(minutes=2)
+    harness.ticks(4)
+    assert len(harness.told) == 2  # once per item, not once per try
+
+    (repo / "README.md").write_bytes(readme)
+    harness.later += timedelta(minutes=2)
+    harness.ticks(4)
+    assert (queued(), active()) == ([], [])
+    assert [s.phase for s in runs(repo)] == ["ready_not_pushed", "ready_not_pushed"]
+
+
+@needs_git
+def test_a_broken_config_keeps_the_job_queued(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = Harness(monkeypatch)
+    harness.agents(*good_run())
+    job = add(repo)
+    good = (repo / "orchestrator.yaml").read_bytes()
+    (repo / "orchestrator.yaml").write_bytes(b"nonsense: true\n")
+    harness.ticks(3)
+
+    assert (queued(), harness.started) == ([job], [])
+    assert len(harness.told) == 1 and "could not start" in harness.told[0]
+
+    (repo / "orchestrator.yaml").write_bytes(good)
+    harness.later += timedelta(minutes=2)
+    harness.ticks(3)
+    assert (queued(), active()) == ([], [])
+    assert runs(repo)[0].phase == "ready_not_pushed"
+
+
+def test_a_job_that_could_not_start_returns_to_its_place(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "queue.json")
+    for task in ("one", "two", "three"):
+        store.add(Job(id="", repo=str(tmp_path), task=task, added_at=datetime(2026, 12, 12)))
+    store.start("q2", ["work"])
+    store.block("q2", "not ready")
+
+    board = store.read()
+    assert [j.id for j in board.queued] == ["q1", "q2", "q3"] and board.active == []
+    assert (board.queued[1].blocked, board.queued[1].accounts) == ("not ready", [])
+
+
+@needs_git
+def test_the_push_question_frees_the_slot(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = Harness(monkeypatch)
+    harness.agents(returns_plan(plan_of(open_questions=[ASK])), *good_run())
+    first, second = add(repo, "one"), add(repo, "two")
+    harness.ticks(3)
+    assert (active(), queued()) == ([first], [second])
+
+    (state,) = runs(repo)
+    state.pending = None
+    RunStore(repo).transition(state, "waiting_push", "as if asked", datetime.now())
+    harness.ticks(3)
+
+    assert harness.started == [first, second]
+    assert (active(), queued()) == ([first], [])  # still answerable, no longer in the way
 
 
 @needs_git
