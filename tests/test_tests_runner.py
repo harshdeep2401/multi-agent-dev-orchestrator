@@ -107,7 +107,6 @@ def test_timeout_kills_the_command(tmp_path: Path) -> None:
     assert result.skipped == ("next",)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 def test_timeout_kills_grandchildren_too(tmp_path: Path) -> None:
     marker = tmp_path / "grandchild-survived"
     grandchild = f"import time; time.sleep(4); open({str(marker)!r}, 'w')"
@@ -218,3 +217,12 @@ def test_read_log_large_file_keeps_head_and_tail(tmp_path: Path) -> None:
     assert text.startswith("HEAD")
     assert text.rstrip().endswith("TAIL")
     assert "skipped" in text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PATHEXT lookup is Windows-only")
+def test_resolve_executable_finds_cmd_shim(tmp_path: Path) -> None:
+    shim = tmp_path / "node_modules" / ".bin" / "tsc.cmd"
+    shim.parent.mkdir(parents=True)
+    shim.write_text("@echo off\n", encoding="utf-8")
+    found = resolve_executable("node_modules/.bin/tsc", tmp_path, os.environ)
+    assert Path(found).name.lower() == "tsc.cmd"

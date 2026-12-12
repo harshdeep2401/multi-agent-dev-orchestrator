@@ -14,29 +14,25 @@
 How it all fits together: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 Design decisions beyond the spec: [`DECISIONS.md`](DECISIONS.md).
 
-> Status: **milestones 1–3 done.** `orch config check` and `orch run --plan-only` work.
-> The full `orch run` (coding, review, PR) arrives in milestones 4–6.
+> Status: **milestones 1–4 done.** `orch config check` and `orch run --plan-only` work, on
+> Windows natively and on Linux. The full `orch run` (coding, review, PR) arrives in milestones 6–9.
 
-## Setup (WSL2 on Windows, or Linux/macOS)
+## Setup (Windows 10/11 native; Linux also works)
 
-Keep repos in the Linux filesystem (`~/code/...`), not under `/mnt/c` or `/mnt/d`.
+Full Windows setup instructions (boot task, Telegram, accounts) come in milestone 11. For now:
 
-```bash
-# tools: git, node (nvm), uv, Claude Code, Codex, GitHub CLI, tmux
-curl -LsSf https://astral.sh/uv/install.sh | sh
-curl -fsSL https://claude.ai/install.sh | bash
-npm install -g @openai/codex
-sudo apt install gh tmux bubblewrap   # bubblewrap: Codex's sandbox
+1. Install Git for Windows (provides Git Bash, which Claude Code's Bash tool uses), uv,
+   Claude Code and the GitHub CLI.
+2. Log in with your subscription, not an API key: run `claude` and choose your Claude plan;
+   run `gh auth login`.
+3. Turn on Windows long paths, and exclude the worktrees folder from Defender scanning;
+   `orch config check` prints the exact commands if either is missing.
+4. Install orch:
 
-# logins (subscriptions, not API keys)
-claude          # choose your Claude subscription, then /exit
-codex login     # sign in with ChatGPT
-gh auth login
-
-# install orch
-git clone <this repo> ~/code/multi-agent-dev-orchestrator
-cd ~/code/multi-agent-dev-orchestrator
-uv tool install --editable .       # or: pipx install .
+```powershell
+git clone <this repo> D:\code\multi-agent-dev-orchestrator
+cd D:\code\multi-agent-dev-orchestrator
+uv tool install --editable .
 ```
 
 Do **not** set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`: if present, the CLIs bill the API.

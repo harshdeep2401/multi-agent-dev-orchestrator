@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -34,13 +34,14 @@ READ_ONLY_TOOLS = "Read,Glob,Grep"
 class ClaudeCodeBackend:
     name = "claude_code"
 
-    def __init__(self, env: Mapping[str, str], executable: str = "claude") -> None:
+    def __init__(self, env: Mapping[str, str], executable: str | Sequence[str] = "claude") -> None:
+        """``executable`` is the program, or a command prefix such as ``[python, fake.py]``."""
         self.env = dict(env)
-        self.executable = executable
+        self.command = (executable,) if isinstance(executable, str) else tuple(executable)
 
     def build_argv(self, request: AgentRequest) -> list[str]:
         argv = [
-            self.executable,
+            *self.command,
             "-p",
             "--output-format",
             "json",

@@ -6,7 +6,16 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from orch.checks import CheckResult, ProbeResult, Status, find_repo_root, has_failures, run_checks
+from orch.checks import (
+    CheckResult,
+    OsKind,
+    ProbeResult,
+    Status,
+    find_git_bash,
+    find_repo_root,
+    has_failures,
+    run_checks,
+)
 from orch.cli import app
 from orch.config import CONFIG_FILENAME
 from orch.env import Env
@@ -38,9 +47,29 @@ class FakeProbe:
             "ls-files --error-unmatch .env": ProbeResult(1, ""),
         }
         self.calls: list[list[str]] = []
+        self.kind: OsKind = "linux"
+        self.environ: dict[str, str] = {}
+        self.files: set[str] = set()
+        self.long_paths: bool | None = True
+        self.exclusions: list[str] | None = []
 
     def which(self, program: str) -> str | None:
         return self.programs.get(program)
+
+    def os_kind(self) -> OsKind:
+        return self.kind
+
+    def env(self, name: str) -> str | None:
+        return self.environ.get(name)
+
+    def is_file(self, path: str) -> bool:
+        return path in self.files
+
+    def long_paths_enabled(self) -> bool | None:
+        return self.long_paths
+
+    def defender_exclusions(self) -> list[str] | None:
+        return self.exclusions
 
     def run(self, argv: Sequence[str], cwd: Path) -> ProbeResult:
         self.calls.append(list(argv))
@@ -131,6 +160,7 @@ def test_missing_cli(repo: Path, cli: str) -> None:
 
 def test_windows_binary_seen_from_wsl_fails(repo: Path) -> None:
     probe = FakeProbe()
+    probe.kind = "wsl"
     probe.programs["codex"] = "/mnt/c/nvm4w/nodejs/codex"
     names = _by_name(run_checks(repo, probe, NO_KEYS))
     assert names["codex CLI"].status is Status.FAIL
@@ -138,8 +168,16 @@ def test_windows_binary_seen_from_wsl_fails(repo: Path) -> None:
     assert ["/mnt/c/nvm4w/nodejs/codex", "--version"] not in probe.calls
 
 
+def test_mnt_drive_path_is_fine_outside_wsl(repo: Path) -> None:
+    probe = FakeProbe()  # plain Linux: /mnt/c is just a folder, not a Windows drive
+    probe.programs["codex"] = "/mnt/c/tools/codex"
+    names = _by_name(run_checks(repo, probe, NO_KEYS))
+    assert names["codex CLI"].status is Status.OK
+
+
 def test_mnt_path_that_is_not_a_drive_is_fine(repo: Path) -> None:
     probe = FakeProbe()
+    probe.kind = "wsl"
     probe.programs["codex"] = "/mnt/data/bin/codex"
     names = _by_name(run_checks(repo, probe, NO_KEYS))
     assert names["codex CLI"].status is Status.OK
@@ -336,3 +374,102 @@ def test_cli_config_check_fails_without_config(tmp_path: Path) -> None:
     assert result.exit_code == 1
     assert "orch init" in result.output
     assert "Config check failed." in result.output
+
+
+# --------------------------------------------------------------------------- Windows checks
+
+GIT_EXE = r"C:\Program Files\Git\cmd\git.exe"
+GIT_BASH = r"C:\Program Files\Git\bin\bash.exe"
+
+
+def _windows_probe() -> FakeProbe:
+    probe = FakeProbe()
+    probe.kind = "windows"
+    probe.programs["git"] = GIT_EXE
+    probe.files.add(GIT_BASH)
+    probe.exclusions = [r"D:\\"]
+    return probe
+
+
+@pytest.mark.parametrize(
+    ("git_exe", "bash"),
+    [
+        (GIT_EXE, GIT_BASH),
+        (r"C:\Program Files\Git\bin\git.exe", GIT_BASH),
+        (r"C:\Program Files\Git\mingw64\bin\git.exe", GIT_BASH),
+    ],
+)
+def test_find_git_bash_next_to_git(git_exe: str, bash: str) -> None:
+    assert find_git_bash(git_exe) == bash
+
+
+def test_windows_checks_only_run_on_windows(repo: Path) -> None:
+    names = _by_name(run_checks(repo, FakeProbe(), NO_KEYS))
+    assert not {"Git Bash", "long paths", "Defender"} & set(names)
+
+
+def test_windows_all_good(repo: Path) -> None:
+    probe = _windows_probe()
+    probe.exclusions = [str(repo.parent.resolve())]  # the worktrees folder sits next to repo
+    names = _by_name(run_checks(repo, probe, NO_KEYS))
+    assert names["Git Bash"].status is Status.OK
+    assert names["Git Bash"].detail == GIT_BASH
+    assert names["long paths"].status is Status.OK
+    assert names["Defender"].status is Status.OK, names["Defender"]
+
+
+def test_git_bash_from_env_var(repo: Path) -> None:
+    probe = _windows_probe()
+    probe.environ["CLAUDE_CODE_GIT_BASH_PATH"] = r"D:\tools\bash.exe"
+    probe.files.add(r"D:\tools\bash.exe")
+    result = _by_name(run_checks(repo, probe, NO_KEYS))["Git Bash"]
+    assert result.status is Status.OK
+    assert "CLAUDE_CODE_GIT_BASH_PATH" in result.detail
+
+
+def test_git_bash_env_var_pointing_nowhere_fails(repo: Path) -> None:
+    probe = _windows_probe()
+    probe.environ["CLAUDE_CODE_GIT_BASH_PATH"] = r"D:\nope\bash.exe"
+    result = _by_name(run_checks(repo, probe, NO_KEYS))["Git Bash"]
+    assert result.status is Status.FAIL
+
+
+def test_missing_git_bash_is_a_warning(repo: Path) -> None:
+    probe = _windows_probe()
+    probe.files.clear()
+    result = _by_name(run_checks(repo, probe, NO_KEYS))["Git Bash"]
+    assert result.status is Status.WARN
+    assert "PowerShell" in result.detail
+
+
+@pytest.mark.parametrize("state", [False, None])
+def test_long_paths_off_or_unknown_warns(repo: Path, state: bool | None) -> None:
+    probe = _windows_probe()
+    probe.long_paths = state
+    result = _by_name(run_checks(repo, probe, NO_KEYS))["long paths"]
+    assert result.status is Status.WARN
+    assert "LongPathsEnabled" in result.detail
+
+
+def test_defender_unreadable_warns_with_instruction(repo: Path) -> None:
+    probe = _windows_probe()
+    probe.exclusions = None
+    result = _by_name(run_checks(repo, probe, NO_KEYS))["Defender"]
+    assert result.status is Status.WARN
+    assert "Add-MpPreference -ExclusionPath" in result.detail
+
+
+def test_defender_scanning_worktrees_warns(repo: Path) -> None:
+    probe = _windows_probe()
+    probe.exclusions = [r"Z:\\elsewhere"]
+    result = _by_name(run_checks(repo, probe, NO_KEYS))["Defender"]
+    assert result.status is Status.WARN
+    assert "is scanned" in result.detail
+
+
+def test_windows_warnings_do_not_fail_the_check(repo: Path) -> None:
+    probe = _windows_probe()
+    probe.files.clear()
+    probe.long_paths = False
+    probe.exclusions = None
+    assert not has_failures(run_checks(repo, probe, NO_KEYS))

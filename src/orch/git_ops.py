@@ -2,14 +2,23 @@
 
 Guardrail: every operation that writes (commit, push) refuses to act on anything but an
 ``orch/`` branch, and never on the base branch. This is enforced here, in code, not in prompts.
+
+Git settings are passed with ``-c``, so the user's repo config is never changed:
+- every call: ``core.longpaths=true`` (deep ``node_modules`` paths on Windows);
+- calls in orch's worktrees (and creating them): ``core.autocrlf=false``, so line endings come
+  from the repo's ``.gitattributes``, not from Git for Windows' system-wide ``autocrlf=true``.
+  Never applied to the user's checkout: files there may be checked out with CRLF by
+  ``autocrlf=true`` and would all look modified.
 """
 
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
+import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +26,14 @@ from pathlib import Path
 WORK_BRANCH_PREFIX = "orch/"
 SLUG_MAX_LEN = 40
 GIT_TIMEOUT_S = 120
+
+# See the module docstring.
+GIT_SETTINGS = ("-c", "core.longpaths=true")
+WORKTREE_GIT_SETTINGS = ("-c", "core.autocrlf=false")
+
+# Removing a worktree on Windows fails while an editor, antivirus scan or leftover process
+# holds a file open. Retry with these waits (seconds) before giving up.
+REMOVE_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0, 8.0)
 
 
 class GitError(Exception):
@@ -31,12 +48,27 @@ class DirtyRepoError(GitError):
     """The repo has uncommitted changes to tracked files."""
 
 
+class WorktreeLockedError(GitError):
+    """A worktree could not be deleted because a file in it stays locked."""
+
+
+def git_executable() -> str:
+    """Full path of git (``git.exe`` on Windows), found with ``shutil.which``."""
+    found = shutil.which("git")
+    if found is None:
+        raise GitError("git not found on PATH")
+    return found
+
+
 @dataclass(frozen=True)
 class Worktree:
     path: Path
     branch: str
     base_branch: str
     base_sha: str
+
+    def git(self) -> Git:
+        return Git(self.path, worktree=True)
 
 
 def slugify(text: str, max_len: int = SLUG_MAX_LEN) -> str:
@@ -63,14 +95,22 @@ def assert_work_branch(branch: str, base_branch: str) -> None:
 class Git:
     """Thin wrapper: ``git`` with an argument list, in one directory, no shell."""
 
-    def __init__(self, cwd: Path, env: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self, cwd: Path, env: Mapping[str, str] | None = None, *, worktree: bool = False
+    ) -> None:
+        """``worktree=True`` for orch's own worktrees (adds ``core.autocrlf=false``)."""
         self.cwd = cwd
         self.env = dict(env) if env is not None else None
+        self.worktree = worktree
+
+    def argv(self, *args: str) -> list[str]:
+        extra = WORKTREE_GIT_SETTINGS if self.worktree else ()
+        return [git_executable(), *GIT_SETTINGS, *extra, *args]
 
     def run(self, *args: str, check: bool = True, input_text: str | None = None) -> str:
         try:
             proc = subprocess.run(
-                ["git", *args],
+                self.argv(*args),
                 cwd=self.cwd,
                 env=self.env,
                 capture_output=True,
@@ -95,7 +135,7 @@ class Git:
         """True if the git command exits 0 (for yes/no queries like ``diff --quiet``)."""
         try:
             proc = subprocess.run(
-                ["git", *args],
+                self.argv(*args),
                 cwd=self.cwd,
                 env=self.env,
                 capture_output=True,
@@ -202,15 +242,53 @@ def create_worktree(
     if path.exists():
         raise GitError(f"worktree path already exists: {path}")
     worktree_root.mkdir(parents=True, exist_ok=True)
-    git.run("worktree", "add", "--quiet", "-b", branch, str(path), base_sha)
+    # autocrlf=false for the checkout into the new worktree, not for the user's checkout.
+    Git(repo_root, worktree=True).run(
+        "worktree", "add", "--quiet", "-b", branch, str(path), base_sha
+    )
     return Worktree(path=path, branch=branch, base_branch=base_branch, base_sha=base_sha)
 
 
-def remove_worktree(repo_root: Path, path: Path) -> None:
-    """Remove the worktree directory. The branch (and its commits) is kept."""
+def remove_worktree(
+    repo_root: Path,
+    path: Path,
+    *,
+    delays_s: Sequence[float] = REMOVE_RETRY_DELAYS_S,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Remove the worktree directory. The branch (and its commits) is kept.
+
+    Retries with back-off while a file is locked (Windows). Raises WorktreeLockedError, naming
+    the folder, if it still can't be deleted after the last retry.
+    """
     git = Git(repo_root)
-    git.run("worktree", "remove", "--force", str(path))
-    git.run("worktree", "prune")
+    last_error: GitError | None = None
+    for delay in (0.0, *delays_s):
+        if delay:
+            sleep(delay)
+        try:
+            if path.exists() and _is_registered(git, path):
+                git.run("worktree", "remove", "--force", str(path))
+            elif path.exists():
+                # Git already unregistered it but left files behind: delete what is left.
+                shutil.rmtree(path)
+            git.run("worktree", "prune")
+            return
+        except (GitError, OSError) as exc:
+            last_error = exc if isinstance(exc, GitError) else GitError(str(exc))
+    raise WorktreeLockedError(
+        f"could not delete worktree {path} after {len(delays_s) + 1} tries: a file in it is "
+        f"probably still open (editor, terminal, antivirus scan). Close it and try again. "
+        f"Last error: {last_error}"
+    )
+
+
+def _is_registered(git: Git, path: Path) -> bool:
+    wanted = path.resolve()
+    for entry in list_worktrees(git.cwd):
+        if Path(entry.get("worktree", "")).resolve() == wanted:
+            return True
+    return False
 
 
 def list_worktrees(repo_root: Path) -> Sequence[dict[str, str]]:

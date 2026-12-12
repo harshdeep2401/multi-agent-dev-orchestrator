@@ -14,6 +14,7 @@ dependencies = [
     "pydantic==2.14.4",
     "pyyaml==6.0.4",
     "python-dotenv==1.2.4",
+    "psutil==7.2.2",
 ]
 
 [dependency-groups]
@@ -22,6 +23,7 @@ dev = [
     "ruff==0.17.6",
     "mypy==2.4.1",
     "types-PyYAML==6.0.12.20261122",
+    "types-psutil==7.2.2.20261206",
 ]
 
 [project.scripts]

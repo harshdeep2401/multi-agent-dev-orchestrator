@@ -98,8 +98,9 @@ def git_repo(tmp_path: Path) -> Path:
     git(repo, "config", "user.email", "orch-test@example.test")
     git(repo, "config", "user.name", "orch test")
     git(repo, "config", "commit.gpgsign", "false")
-    (repo / "README.md").write_text("hello\n", encoding="utf-8")
-    (repo / ".gitignore").write_text(".orch/\n", encoding="utf-8")
+    # Bytes, not text mode: on Windows text mode would write CRLF.
+    (repo / "README.md").write_bytes(b"hello\n")
+    (repo / ".gitignore").write_bytes(b".orch/\n")
     git(repo, "add", "--all")
     git(repo, "commit", "--quiet", "-m", "init")
     return repo

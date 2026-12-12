@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import platform
 import shutil
 import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
-from typing import Protocol
+from pathlib import Path, PureWindowsPath
+from typing import Literal, Protocol
 
 from orch.config import (
     API_KEY_ENV_VARS,
@@ -22,6 +25,11 @@ from orch.config import (
 from orch.env import DOTENV_FILENAME, Env
 
 PROBE_TIMEOUT_S = 30
+
+OsKind = Literal["windows", "wsl", "linux", "other"]
+
+# Claude Code reads this to find Git Bash on Windows (verified in its setup docs, 2026-12-12).
+GIT_BASH_ENV = "CLAUDE_CODE_GIT_BASH_PATH"
 
 
 class Status(Enum):
@@ -50,10 +58,71 @@ class Probe(Protocol):
 
     def run(self, argv: Sequence[str], cwd: Path) -> ProbeResult: ...
 
+    def os_kind(self) -> OsKind: ...
+
+    def env(self, name: str) -> str | None: ...
+
+    def is_file(self, path: str) -> bool: ...
+
+    def long_paths_enabled(self) -> bool | None:
+        """Windows ``LongPathsEnabled``; None if it can't be read."""
+        ...
+
+    def defender_exclusions(self) -> list[str] | None:
+        """Windows Defender excluded paths; None if they can't be read (needs admin)."""
+        ...
+
 
 class SystemProbe:
     def which(self, program: str) -> str | None:
         return shutil.which(program)
+
+    def os_kind(self) -> OsKind:
+        if sys.platform == "win32":
+            return "windows"
+        if sys.platform.startswith("linux"):
+            wsl = "microsoft" in platform.release().lower() or "WSL_DISTRO_NAME" in os.environ
+            return "wsl" if wsl else "linux"
+        return "other"
+
+    def env(self, name: str) -> str | None:
+        return os.environ.get(name) or None
+
+    def is_file(self, path: str) -> bool:
+        return Path(path).is_file()
+
+    def long_paths_enabled(self) -> bool | None:
+        if sys.platform != "win32":
+            return None
+        import winreg
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem"
+            ) as key:
+                value, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
+        except OSError:
+            return None
+        return bool(value)
+
+    def defender_exclusions(self) -> list[str] | None:
+        powershell = shutil.which("powershell")
+        if powershell is None:
+            return None
+        result = self.run(
+            [
+                powershell,
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-MpPreference).ExclusionPath",
+            ],
+            Path.cwd(),
+        )
+        # Without admin rights Defender answers "N/A: Must be an administrator to view ...".
+        if result.returncode != 0 or result.output.startswith("N/A"):
+            return None
+        return [line.strip() for line in result.output.splitlines() if line.strip()]
 
     def run(self, argv: Sequence[str], cwd: Path) -> ProbeResult:
         try:
@@ -106,9 +175,10 @@ def run_checks(
     results += _check_dotenv_hygiene(repo_root, probe)
     results += _check_commands(repo_root, config, probe)
     results += _check_notifications(config, env)
-    results.append(
-        CheckResult(Status.OK, "worktrees", str(config.resolve_worktree_root(repo_root)))
-    )
+    worktree_root = config.resolve_worktree_root(repo_root)
+    results.append(CheckResult(Status.OK, "worktrees", str(worktree_root)))
+    if probe.os_kind() == "windows":
+        results += _check_windows(config, probe, worktree_root)
     return results
 
 
@@ -180,7 +250,7 @@ def _check_backends(repo_root: Path, config: OrchestratorConfig, probe: Probe) -
         if path is None:
             out.append(CheckResult(Status.FAIL, label, f"not found on PATH (backend {backend})"))
             continue
-        if _is_windows_binary_in_wsl(path):
+        if probe.os_kind() == "wsl" and _is_windows_binary_in_wsl(path):
             out.append(
                 CheckResult(
                     Status.FAIL,
@@ -205,6 +275,84 @@ def _check_backends(repo_root: Path, config: OrchestratorConfig, probe: Probe) -
 def _is_windows_binary_in_wsl(path: str) -> bool:
     """WSL appends the Windows PATH, so `codex` can resolve to /mnt/c/... which can't run."""
     return path.startswith("/mnt/") and len(path) > 6 and path[6] == "/"
+
+
+def _check_windows(
+    config: OrchestratorConfig, probe: Probe, worktree_root: Path
+) -> list[CheckResult]:
+    out: list[CheckResult] = []
+    if "claude_code" in config.backends_in_use():
+        out.append(_check_git_bash(probe))
+    out.append(_check_long_paths(probe))
+    out.append(_check_defender(probe, worktree_root))
+    return out
+
+
+def find_git_bash(git_path: str) -> str:
+    """Git Bash that belongs to ``git_path``: ``<Git>/bin/bash.exe`` for ``<Git>/cmd/git.exe``.
+
+    Not ``bash`` on PATH: on Windows that is often ``System32\\bash.exe``, which starts WSL.
+    """
+    exe = PureWindowsPath(git_path)
+    root = exe.parent.parent
+    if exe.parent.name.lower() == "bin" and exe.parent.parent.name.lower() == "mingw64":
+        root = exe.parent.parent.parent
+    return str(root / "bin" / "bash.exe")
+
+
+def _check_git_bash(probe: Probe) -> CheckResult:
+    """Claude Code's Bash tool needs Git Bash; without it Claude Code falls back to PowerShell."""
+    label = "Git Bash"
+    configured = probe.env(GIT_BASH_ENV)
+    if configured:
+        if probe.is_file(configured):
+            return CheckResult(Status.OK, label, f"{configured} (from {GIT_BASH_ENV})")
+        return CheckResult(Status.FAIL, label, f"{GIT_BASH_ENV}={configured} does not exist")
+    git = probe.which("git")
+    candidate = find_git_bash(git) if git else None
+    if candidate and probe.is_file(candidate):
+        return CheckResult(Status.OK, label, candidate)
+    return CheckResult(
+        Status.WARN,
+        label,
+        "not found: install Git for Windows (Claude Code uses PowerShell without it), "
+        f"or set {GIT_BASH_ENV} to its bash.exe",
+    )
+
+
+def _check_long_paths(probe: Probe) -> CheckResult:
+    label = "long paths"
+    enabled = probe.long_paths_enabled()
+    if enabled:
+        return CheckResult(Status.OK, label, "enabled")
+    fix = (
+        "as admin, run in PowerShell: New-ItemProperty -Path "
+        "'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem' -Name LongPathsEnabled "
+        "-Value 1 -PropertyType DWORD -Force"
+    )
+    state = "could not be read" if enabled is None else "off"
+    return CheckResult(Status.WARN, label, f"Windows long paths {state}; {fix}")
+
+
+def _check_defender(probe: Probe, worktree_root: Path) -> CheckResult:
+    """Best effort: real-time scanning slows npm/git in worktrees and can lock files."""
+    label = "Defender"
+    root = str(worktree_root.resolve())
+    fix = f"as admin, run in PowerShell: Add-MpPreference -ExclusionPath '{root}'"
+    exclusions = probe.defender_exclusions()
+    if exclusions is None:
+        return CheckResult(
+            Status.WARN, label, f"could not read exclusions (needs admin); if not done yet, {fix}"
+        )
+    if any(_is_within(root, excluded) for excluded in exclusions):
+        return CheckResult(Status.OK, label, f"{root} is excluded from scanning")
+    return CheckResult(Status.WARN, label, f"{root} is scanned; {fix}")
+
+
+def _is_within(path: str, folder: str) -> bool:
+    p = PureWindowsPath(path)
+    f = PureWindowsPath(folder)
+    return p == f or f in p.parents
 
 
 def _claude_login(result: ProbeResult, label: str, version: str) -> CheckResult:

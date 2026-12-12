@@ -9,8 +9,8 @@ Everything runs **on your machine, on your subscriptions**: Claude Code (Claude 
 Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call billing.
 
 > **Status legend:** ✅ built · 🚧 next milestones · 💡 planned after v1.
-> Built so far: milestones 1–3 (config, `orch config check`, git worktrees, command runner,
-> Claude/Codex backends, planner, run state, `orch run --plan-only`).
+> Built so far: milestones 1–4 (config, `orch config check`, git worktrees, command runner,
+> Claude/Codex backends, planner, run state, `orch run --plan-only`, Windows native support).
 >
 > **Spec v2 (`ORCHESTRATOR_SPEC_V2.md`) is now the source of truth.** Sections 1–11 below still
 > describe the v1 design as built; each is rewritten when the v2 milestone that changes it lands
@@ -64,12 +64,12 @@ Three ideas carry the whole design:
 |---|---|---|
 | `cli.py` | `orch` commands (Typer). Thin: parses args, calls the modules below. | ✅ stubs + `config check` |
 | `config.py` | `orchestrator.yaml` schema (Pydantic). Strict: unknown/duplicate keys are errors. | ✅ |
-| `checks.py` | `orch config check`: config, git, CLIs + logins, commands, notification vars. | ✅ |
+| `checks.py` | `orch config check`: config, git, CLIs + logins, commands, notification vars; on Windows also Git Bash, long paths, Defender exclusion (warnings). | ✅ |
 | `env.py` | Secrets from env / `.env`; builds the scrubbed environment for every child process. | ✅ |
 | `logging_utils.py` | `redact()`: removes known secret values and credential-shaped strings. | ✅ |
 | `paths.py` | Glob matching for `protected_paths` (`**`, `*`, `?`, anchored at repo root). | ✅ |
-| `git_ops.py` | Worktrees, branch names, diffs, changed files, guarded commit and push. | ✅ |
-| `proc.py` | Runs a child process: no shell, log file, timeout, kills the whole process tree. | ✅ |
+| `git_ops.py` | Worktrees, branch names, diffs, changed files, guarded commit and push. Git settings via `-c` (`core.longpaths`; `core.autocrlf=false` in worktrees only); removal retries locked files. | ✅ |
+| `proc.py` | Runs a child process: no shell, `shutil.which` resolution (`npm` → `npm.cmd`), log file, timeout, kills the whole process tree (process group on POSIX, `psutil` on Windows). | ✅ |
 | `tests_runner.py` | Runs the configured commands in order, stops at first failure, trims output. | ✅ |
 | `truncation.py` | Shrinks long output: keeps head, failure lines with context, and tail. | ✅ |
 | `backends/` | `claude_code` and `codex` adapters behind one `AgentBackend` interface. | ✅ read-only · edit mode M4 |
@@ -208,6 +208,10 @@ Detach with `Ctrl+b d`; the run continues. `tmux attach` brings it back.
 
 - Worktrees live in a **sibling directory**: `~/code/myapp-orch-worktrees/<run-id>/`
   (override with `worktree_root`). One directory per run, removable after the PR.
+- Windows: orch's git calls pass `-c core.longpaths=true`; creating a worktree and every call
+  inside it also pass `-c core.autocrlf=false`, so line endings come from `.gitattributes`.
+  The user's checkout is read with its own settings (a CRLF `autocrlf=true` checkout is clean).
+  Removing a worktree retries with back-off while a file is locked, then names the folder.
 - Branch names: `orch/<slug>-<YYYYmmdd-HHMMSS>`, with `-2`, `-3`… on collision.
 - **Guardrail in code:** `commit_all` and `push` refuse any branch that isn't `orch/…` or that
   equals `base_branch`. Push uses an explicit refspec, so it pushes exactly that branch.
@@ -324,8 +328,8 @@ notifications:
 | 1 | Skeleton: packaging, CLI, config, `orch config check` | ✅ |
 | 2 | Git worktrees + command runner with output trimming | ✅ |
 | 3 | Backends + planner, structured plan, `orch run --plan-only` | ✅ (not yet committed) |
-| 4 | Windows port: develop on Windows; executable resolution, process-tree kill, Git Bash check, worktree git settings, long-path/Defender warnings, locked-file retries; WSL checks removed or Linux-only; suite green on Windows and Linux | 🚧 next |
-| 5 | Accounts and user config: user-level `config.yaml`, role `account`, `CLAUDE_CONFIG_DIR`/`CODEX_HOME` pass-through, per-account usage ledger, login checks | 🚧 |
+| 4 | Windows port: develop on Windows; executable resolution, process-tree kill, Git Bash check, worktree git settings, long-path/Defender warnings, locked-file retries; WSL checks removed or Linux-only; suite green on Windows and Linux | ✅ |
+| 5 | Accounts and user config: user-level `config.yaml`, role `account`, `CLAUDE_CONFIG_DIR`/`CODEX_HOME` pass-through, per-account usage ledger, login checks | 🚧 next |
 | 6 | Coder, fix loop, confinement, tiers: edit mode, worktree confinement on Windows, `fast` tier, secrets for tests, ports, protected-path check on changed files, commits | 🚧 |
 | 7 | Full tier and reviewer loop: `full` tier, GPU lock, review against the instructions file, review loop, `manual` list | 🚧 |
 | 8 | Plan phases and write-back: plan-file format (proposed, then agreed), `--plan --phase`, `orch plan check`, write-back commit | 🚧 |

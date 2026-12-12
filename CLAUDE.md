@@ -59,18 +59,16 @@ model call is faked), `scripts/check.py`.
 
 ## Environment quirks
 
-> Spec v2 moves `orch` to **Windows 11 native** in milestone 4. The WSL notes below describe the
-> current dev setup until that move is done; update this section as part of milestone 4.
-
-- Dev runs in **WSL2 Ubuntu-24.04**; the repo lives at `~/code/multi-agent-dev-orchestrator`
-  (Linux filesystem; `/mnt/d` is slow). There is no other distro; plain `wsl` opens it.
-- Tools in WSL: uv, node via nvm, `claude` (~/.local/bin), `codex` (npm global), `gh`, `tmux`.
-- WSL appends the Windows PATH: in shells where nvm isn't loaded, `codex`/`npm` resolve to
-  Windows copies under `/mnt/c` that can't run. nvm is loaded from `~/.profile` to prevent it;
-  `orch config check` flags it.
-- Codex warns that `bubblewrap` is missing and falls back to its bundled copy;
-  `sudo apt install bubblewrap` silences it.
-- Full check suite takes ~15 s.
+- Dev runs on **Windows native** (Windows 10 22H2 at present); the repo is at
+  `D:\code\multi-agent-dev-orchestrator`, the demo repo at `D:\code\orch-demo-todo`.
+- Windows tools: Git for Windows (Git Bash at `C:\Program Files\Git\bin\bash.exe`), uv, Python,
+  node via nvm4w, `claude.exe` (`~\.local\bin`), `gh`. `codex` is an npm `.cmd` shim (deferred).
+- Git for Windows sets `core.autocrlf=true` system-wide. This repo enforces LF via
+  `.gitattributes`; both clones also set `core.autocrlf=false` locally.
+- `bash` on PATH is `System32\bash.exe` (it starts WSL), not Git Bash.
+- Defender exclusions can only be read as admin, so `config check` warns about them.
+- Full check suite: ~55 s on Windows, ~17 s on Linux. Linux runs in CI; until WSL is cleaned up,
+  also in WSL with `UV_PROJECT_ENVIRONMENT=~/.venvs/orch-linux` (keeps the Windows `.venv` intact).
 
 ## Product decisions already made (don't re-ask)
 
@@ -83,17 +81,14 @@ model call is faked), `scripts/check.py`.
 
 ## State (as of 2026-12-12)
 
-- Done: milestones 1–3. M3 = read-only `claude_code`/`codex` backends, repo summary, planner
-  (validated JSON plan, one retry), run state in `.orch/runs/<id>/`, `orch run --plan-only`.
-  289 tests green; real plan-only runs with Opus and gpt-6-luna succeeded on
-  `~/code/orch-demo-todo` (demo repo for testing).
-- Milestones 1–3 are committed. The `DECISIONS.md` entries v2 changes are settled (#40–49).
+- Done: milestones 1–3 (committed) and milestone 4, the Windows port (awaiting review, not
+  committed). Checks green: Windows 311 passed / 0 skipped, Linux 309 passed / 2 skipped
+  (Windows-only tests). Real plan-only run with Claude Opus on Windows succeeded on the demo repo.
 - **Claude Code only for now** (#49): new work targets `claude_code`; the Codex backend stays as
   built but is not ported or extended until I bring it back into scope.
-- Next: **milestone 4 (v2): Windows port**: develop on Windows, spec v2 §3.1 (executable
-  resolution, process-tree kill, Git Bash check, worktree git settings, long-path/Defender
-  warnings, locked-file retries, WSL checks removed or Linux-only), suite green on Windows and
-  Linux. The coder/fix loop moved to milestone 6.
+- After milestone 4 is approved: remove from WSL (my request): Claude Code + login, gh, Codex +
+  logins, nvm/node, uv, caches, and the old repo copies under `~/code`. WSL itself stays.
+- Next: milestone 5: accounts and user config.
 
 ## Definition of done for a milestone
 

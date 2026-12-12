@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -206,13 +205,12 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 7, "output
 """
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="fake CLI uses a shebang")
 def test_run_end_to_end_with_fake_cli(tmp_path: Path) -> None:
     exe = write_fake_cli(tmp_path, "codex", FAKE_CODEX)
     record = tmp_path / "record.json"
     env = {**os.environ, "FAKE_RECORD": str(record)}
     env.pop("OPENAI_API_KEY", None)
-    result = CodexBackend(env, executable=str(exe)).run(
+    result = CodexBackend(env, executable=exe).run(
         _request(tmp_path, prompt="abc", output_schema=SCHEMA)
     )
     assert result.ok, result.error

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -10,6 +12,7 @@ from orch.git_ops import (
     Git,
     GitError,
     GuardrailError,
+    WorktreeLockedError,
     assert_work_branch,
     create_worktree,
     list_worktrees,
@@ -213,3 +216,109 @@ def test_remove_worktree_keeps_branch(git_repo: Path) -> None:
 def test_git_error_carries_stderr(git_repo: Path) -> None:
     with pytest.raises(GitError, match=r"unknown revision|bad revision|Needed a single revision"):
         Git(git_repo).rev("does-not-exist")
+
+
+@needs_git
+def test_worktree_keeps_lf_even_with_autocrlf_true(git_repo: Path) -> None:
+    # Git for Windows sets core.autocrlf=true system-wide; orch must not convert line endings.
+    git(git_repo, "config", "core.autocrlf", "true")
+    path = _new_worktree(git_repo)
+    assert (path / "README.md").read_bytes() == b"hello\n"
+    (path / "new.txt").write_bytes(b"a\nb\n")
+    Git(path, worktree=True).commit_all("feat: add file", base_branch="main")
+    assert git(path, "cat-file", "-p", "HEAD:new.txt") == "a\nb\n"
+
+
+def test_git_settings_for_checkout_and_worktree(tmp_path: Path) -> None:
+    assert Git(tmp_path).argv("status")[1:] == ["-c", "core.longpaths=true", "status"]
+    assert Git(tmp_path, worktree=True).argv("status")[1:] == [
+        "-c",
+        "core.longpaths=true",
+        "-c",
+        "core.autocrlf=false",
+        "status",
+    ]
+
+
+@needs_git
+def test_crlf_checkout_with_autocrlf_true_is_not_dirty(git_repo: Path) -> None:
+    # Git for Windows: autocrlf=true checks LF blobs out as CRLF. That checkout is clean.
+    git(git_repo, "config", "core.autocrlf", "true")
+    git(git_repo, "rm", "--quiet", "--cached", "-r", ".")
+    git(git_repo, "reset", "--quiet", "--hard")  # a real checkout, as Git for Windows makes
+    assert (git_repo / "README.md").read_bytes() == b"hello\r\n"
+    Git(git_repo).ensure_clean()
+    # Read with autocrlf=false, the same checkout looks modified: why it is worktree-only.
+    assert Git(git_repo, worktree=True).tracked_changes() != []
+    path = _new_worktree(git_repo)
+    assert (path / "README.md").read_bytes() == b"hello\n"
+
+
+@needs_git
+def test_remove_worktree_retries_while_locked(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _new_worktree(git_repo)
+    real_run = Git.run
+    failures = {"left": 2}
+
+    def flaky_run(self: Git, *args: str, **kwargs: Any) -> str:
+        if args[:2] == ("worktree", "remove") and failures["left"]:
+            failures["left"] -= 1
+            raise GitError("Permission denied: file is in use")
+        return real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(Git, "run", flaky_run)
+    waits: list[float] = []
+    remove_worktree(git_repo, path, delays_s=(0.1, 0.2, 0.4), sleep=waits.append)
+    assert waits == [0.1, 0.2]
+    assert not path.exists()
+
+
+@needs_git
+def test_remove_worktree_gives_up_with_a_clear_error(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _new_worktree(git_repo)
+    real_run = Git.run
+
+    def locked_run(self: Git, *args: str, **kwargs: Any) -> str:
+        if args[:2] == ("worktree", "remove"):
+            raise GitError("Permission denied: file is in use")
+        return real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(Git, "run", locked_run)
+    waits: list[float] = []
+    with pytest.raises(WorktreeLockedError, match="after 3 tries") as info:
+        remove_worktree(git_repo, path, delays_s=(0.1, 0.2), sleep=waits.append)
+    assert str(path) in str(info.value)
+    assert waits == [0.1, 0.2]
+
+
+@needs_git
+def test_remove_worktree_deletes_leftovers_git_unregistered(git_repo: Path) -> None:
+    path = _new_worktree(git_repo)
+    git(git_repo, "worktree", "remove", "--force", str(path))
+    path.mkdir()
+    (path / "leftover.log").write_text("x", encoding="utf-8")
+    remove_worktree(git_repo, path, sleep=lambda _: None)
+    assert not path.exists()
+
+
+@needs_git
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows locks open files")
+def test_remove_worktree_waits_for_a_real_lock(git_repo: Path) -> None:
+    path = _new_worktree(git_repo)
+    handle = (path / "README.md").open("rb")  # an open file blocks deletion on Windows
+    waits: list[float] = []
+
+    def close_editor(delay: float) -> None:
+        waits.append(delay)
+        handle.close()  # as if the editor holding the file had been closed
+
+    try:
+        remove_worktree(git_repo, path, delays_s=(0.1,), sleep=close_editor)
+    finally:
+        handle.close()
+    assert waits == [0.1]  # the first try really hit the lock
+    assert not path.exists()

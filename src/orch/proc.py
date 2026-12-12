@@ -1,7 +1,10 @@
 """Run a child process without a shell: output to a log file, a hard timeout, tree kill.
 
-Used for the target repo's commands now and for agent CLIs later. Output goes straight to a
-file (not memory) so huge outputs are safe and the log can be followed live (`tail -f`).
+Used for the target repo's commands and for agent CLIs. Output goes straight to a file (not
+memory) so huge outputs are safe and the log can be followed live.
+
+Windows: programs are resolved with ``shutil.which`` (so ``npm`` finds ``npm.cmd``), and a
+timeout kills the whole tree with psutil (DECISIONS.md #47). POSIX uses process groups.
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
+
+import psutil
 
 # After a timeout: polite stop, then this long before a hard kill.
 KILL_GRACE_S = 5.0
@@ -39,13 +44,22 @@ def resolve_executable(program: str, cwd: Path, env: Mapping[str, str]) -> str:
     """Full path of ``program``: relative paths are resolved against ``cwd``, names via PATH."""
     if "/" in program or "\\" in program:
         candidate = (cwd / program).resolve()
-        if candidate.is_file():
-            return str(candidate)
+        for path in (candidate, *_windows_variants(candidate)):
+            if path.is_file():
+                return str(path)
         raise CommandNotFoundError(f"{program!r} not found in {cwd}")
     found = shutil.which(program, path=env.get("PATH"))
     if found is None:
         raise CommandNotFoundError(f"{program!r} not found on PATH")
     return found
+
+
+def _windows_variants(path: Path) -> list[Path]:
+    """On Windows, ``node_modules/.bin/tsc`` is really ``tsc.cmd``: try each PATHEXT suffix."""
+    if sys.platform != "win32" or path.suffix:
+        return []
+    exts = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+    return [path.with_name(path.name + ext.lower()) for ext in exts if ext]
 
 
 def _popen_kwargs() -> dict[str, object]:
@@ -57,11 +71,7 @@ def _popen_kwargs() -> dict[str, object]:
 
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
     if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            capture_output=True,
-            check=False,
-        )
+        _kill_tree_psutil(proc.pid)
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -74,6 +84,24 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             return
+
+
+def _kill_tree_psutil(pid: int) -> None:
+    """Terminate ``pid`` and all its descendants, then kill whatever is left after a grace."""
+    try:
+        root = psutil.Process(pid)
+        # Collect the tree first: once the root dies, its children can't be found from it.
+        procs = [*root.children(recursive=True), root]
+    except psutil.NoSuchProcess:
+        return
+    for p in procs:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            p.terminate()
+    _, alive = psutil.wait_procs(procs, timeout=KILL_GRACE_S)
+    for p in alive:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            p.kill()
+    psutil.wait_procs(alive, timeout=KILL_GRACE_S)
 
 
 def run_process(

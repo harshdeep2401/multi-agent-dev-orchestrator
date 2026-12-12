@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,9 +30,10 @@ from orch.proc import CommandNotFoundError, run_process
 class CodexBackend:
     name = "codex"
 
-    def __init__(self, env: Mapping[str, str], executable: str = "codex") -> None:
+    def __init__(self, env: Mapping[str, str], executable: str | Sequence[str] = "codex") -> None:
+        """``executable`` is the program, or a command prefix such as ``[python, fake.py]``."""
         self.env = dict(env)
-        self.executable = executable
+        self.command = (executable,) if isinstance(executable, str) else tuple(executable)
 
     def build_argv(self, request: AgentRequest, schema_path: Path, last_path: Path) -> list[str]:
         if request.mode != "read_only":
@@ -40,7 +41,7 @@ class CodexBackend:
         if request.resume_session_id:
             raise NotImplementedError("resuming codex sessions arrives in milestone 4")
         argv = [
-            self.executable,
+            *self.command,
             "exec",
             "--json",
             "--skip-git-repo-check",

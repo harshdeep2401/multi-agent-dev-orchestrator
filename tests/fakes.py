@@ -97,11 +97,13 @@ def factory_for(backend: AgentBackend) -> Callable[[str, Mapping[str, str]], Age
     return make
 
 
-def write_fake_cli(directory: Path, name: str, script: str) -> Path:
-    """A fake `claude`/`codex` executable (POSIX) written in Python."""
+def write_fake_cli(directory: Path, name: str, script: str) -> list[str]:
+    """A fake `claude`/`codex` CLI written in Python; returns the command that runs it.
+
+    Run as ``[python, script]`` rather than through a shebang, so it works on Windows too.
+    """
     import sys
 
-    path = directory / name
-    path.write_text(f"#!{sys.executable}\n{script}", encoding="utf-8")
-    path.chmod(0o755)
-    return path
+    path = directory / f"{name}.py"
+    path.write_text(script, encoding="utf-8")
+    return [sys.executable, str(path)]

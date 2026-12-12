@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -198,16 +197,13 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
                   "usage": {"input_tokens": 1, "output_tokens": 2}}))
 """
 
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="fake CLI uses a shebang")
 
-
-@posix_only
 def test_run_end_to_end_with_fake_cli(tmp_path: Path) -> None:
     exe = write_fake_cli(tmp_path, "claude", FAKE_CLAUDE)
     record = tmp_path / "record.json"
     env = {**os.environ, "FAKE_RECORD": str(record)}
     env.pop("ANTHROPIC_API_KEY", None)
-    backend = ClaudeCodeBackend(env, executable=str(exe))
+    backend = ClaudeCodeBackend(env, executable=exe)
     work = tmp_path / "work"
     work.mkdir()
     result = backend.run(_request(tmp_path, workdir=work, prompt="hello", output_schema=SCHEMA))
@@ -226,21 +222,19 @@ def test_run_end_to_end_with_fake_cli(tmp_path: Path) -> None:
     assert json.loads((logs / "planner-1.claude.json").read_text())["session_id"] == "s1"
 
 
-@posix_only
 def test_run_timeout(tmp_path: Path) -> None:
     exe = write_fake_cli(tmp_path, "claude", FAKE_CLAUDE)
     env = {**os.environ, "FAKE_RECORD": str(tmp_path / "r.json"), "FAKE_MODE": "sleep"}
-    result = ClaudeCodeBackend(env, executable=str(exe)).run(_request(tmp_path, timeout_s=1))
+    result = ClaudeCodeBackend(env, executable=exe).run(_request(tmp_path, timeout_s=1))
     assert not result.ok
     assert result.timed_out
     assert "timed out" in (result.error or "")
 
 
-@posix_only
 def test_run_garbage_output(tmp_path: Path) -> None:
     exe = write_fake_cli(tmp_path, "claude", FAKE_CLAUDE)
     env = {**os.environ, "FAKE_RECORD": str(tmp_path / "r.json"), "FAKE_MODE": "garbage"}
-    result = ClaudeCodeBackend(env, executable=str(exe)).run(_request(tmp_path))
+    result = ClaudeCodeBackend(env, executable=exe).run(_request(tmp_path))
     assert not result.ok
     assert "no JSON result" in (result.error or "")
 
