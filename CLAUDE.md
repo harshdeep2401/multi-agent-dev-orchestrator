@@ -22,6 +22,8 @@ Where the two differ, this file wins.
 
 ## How to run a piece of work
 
+- **This repository only.** Don't mention or bring in any other repository or project, in chat,
+  docs or commits. Real-CLI checks use a throwaway repo created in a temporary folder.
 - Follow the milestones in `ORCHESTRATOR_SPEC_V2.md` §15. Where it conflicts with
   `DECISIONS.md`, don't pick silently: list the conflict and ask me. One
   milestone at a time, then **stop** with a short report: what changed, what was verified
@@ -43,10 +45,11 @@ model call is faked), `scripts/check.py`.
 
 ## Read first
 
-1. `ARCHITECTURE.md`: how it works and what is built.
-2. `DECISIONS.md`: decisions beyond / changing the spec (subscriptions instead of APIs!).
-3. `ORCHESTRATOR_SPEC_V2.md`: **the current spec** (single source of truth; replaces v1).
-4. `ORCHESTRATOR_SPEC.md`: the original v1 spec, kept for history only.
+1. `HANDOFF.md`: where the next milestone starts.
+2. `ARCHITECTURE.md`: how it works and what is built.
+3. `DECISIONS.md`: decisions beyond / changing the spec (subscriptions instead of APIs!).
+4. `ORCHESTRATOR_SPEC_V2.md`: **the current spec** (single source of truth; replaces v1).
+5. `ORCHESTRATOR_SPEC.md`: the original v1 spec, kept for history only.
 
 ## Project hard rules
 
@@ -60,7 +63,7 @@ model call is faked), `scripts/check.py`.
 ## Environment quirks
 
 - Dev runs on **Windows native** (Windows 10 22H2 at present); the repo is at
-  `D:\code\multi-agent-dev-orchestrator`, the demo repo at `D:\code\orch-demo-todo`.
+  `D:\code\multi-agent-dev-orchestrator`.
 - Windows tools: Git for Windows (Git Bash at `C:\Program Files\Git\bin\bash.exe`), uv, Python,
   node via nvm4w, `claude.exe` (`~\.local\bin`), `gh`. `codex` is an npm `.cmd` shim (deferred).
 - Git for Windows sets `core.autocrlf=true` system-wide. This repo enforces LF via
@@ -73,7 +76,7 @@ model call is faked), `scripts/check.py`.
 ## Product decisions already made (don't re-ask)
 
 - Subscriptions, not APIs. Defaults: planner `claude-opus-5-5`, coder `claude-sonnet-5-5`,
-  reviewer Codex `gpt-6-luna` (effort medium). Models are configurable per role.
+  reviewer `claude-opus-5-5` until Codex is back in scope (#83). Models are configurable per role.
 - Spec v2 (2026-12-12): Windows 11 native first; named accounts per role (user config);
   test tiers `fast`/`full`/`manual`; one plan phase per run with write-back to the plan file;
   Telegram bot as the main interface (ntfy one-way); `push: ask` by default; `orch serve`
@@ -82,16 +85,19 @@ model call is faked), `scripts/check.py`.
 ## State (as of 2026-12-12)
 
 - Done: milestones 1–5, committed and pushed to GitHub (public; history was cleaned of private
-  details before the first push). CI is green on Linux (3.11, 3.13), macOS and Windows.
+  details before the first push). CI was green on Linux (3.11, 3.13), macOS and Windows.
+- Done: milestone 6 (coder, fix loop, confinement, `fast` tier), committed, not yet pushed.
+  Checked on Windows only.
 - Public repo: keep personal details and private project names out of files and commits. This
   clone commits with the GitHub no-reply address.
 - **Claude Code only for now** (#49): new work targets `claude_code`; the Codex backend stays as
   built but is not ported or extended until I bring it back into scope.
 - WSL cleaned on 2026-12-12 (tools, logins, repo copies). Only the apt `gh` package is left: it
   needs the sudo password.
-- Next: milestone 6: coder, fix loop, confinement, tiers.
+- Next: milestone 7: `full` tier and reviewer loop. Start from `HANDOFF.md`.
 
 ## Definition of done for a milestone
 
 `uv run python scripts/check.py` green (report the numbers); new behaviour has tests;
-`ARCHITECTURE.md` + `DECISIONS.md` updated; short report; stop.
+`ARCHITECTURE.md` + `DECISIONS.md` updated; `HANDOFF.md` rewritten for the next milestone; short
+report; stop.

@@ -100,11 +100,11 @@ def test_no_effort_no_schema(tmp_path: Path) -> None:
     assert "--output-schema" not in argv
 
 
-def test_edit_and_resume_not_yet(tmp_path: Path) -> None:
+def test_edit_and_resume_are_not_supported(tmp_path: Path) -> None:
     backend = CodexBackend({})
-    with pytest.raises(NotImplementedError, match="milestone 4"):
+    with pytest.raises(NotImplementedError, match="read-only"):
         backend.build_argv(_request(tmp_path, mode="edit"), tmp_path / "s", tmp_path / "l")
-    with pytest.raises(NotImplementedError, match="milestone 4"):
+    with pytest.raises(NotImplementedError, match="not supported"):
         backend.build_argv(
             _request(tmp_path, resume_session_id="x"), tmp_path / "s", tmp_path / "l"
         )

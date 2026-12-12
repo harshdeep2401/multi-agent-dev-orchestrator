@@ -107,3 +107,22 @@ def write_fake_cli(directory: Path, name: str, script: str) -> list[str]:
     path = directory / f"{name}.py"
     path.write_text(script, encoding="utf-8")
     return [sys.executable, str(path)]
+
+
+def writes(
+    files: Mapping[str, str],
+    *,
+    delete: tuple[str, ...] = (),
+    message: str = "feat: change things",
+) -> Responder:
+    """A coder that writes ``files`` into its workdir and answers in the coder's schema."""
+
+    def respond(request: AgentRequest) -> AgentResult:
+        for name, content in files.items():
+            path = request.workdir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content.encode("utf-8"))
+        answer = {"summary": "done", "commit_message": message, "delete_files": list(delete)}
+        return agent_result(request, structured=answer)
+
+    return respond

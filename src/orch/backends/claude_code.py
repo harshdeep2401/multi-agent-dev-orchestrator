@@ -1,14 +1,16 @@
 """Claude Code backend: ``claude -p`` headless, logged in with the user's Claude subscription.
 
-Verified against Claude Code 2.1.332 (see DECISIONS.md, milestone 3):
+Verified against Claude Code 2.1.332 and 2.1.346 (see DECISIONS.md, milestones 3 and 6):
 - the prompt goes on stdin (variadic flags like ``--tools`` would swallow a trailing prompt,
   and one argv string is capped at 128 KB on Linux);
 - ``--output-format json`` prints one JSON object; with ``--json-schema`` the validated answer
   is in ``structured_output``;
-- read-only = ``--tools Read,Glob,Grep --permission-mode dontAsk``: no edit, write or shell tool
-  exists in the session at all, and anything else is denied without prompting;
-- ``--setting-sources user --strict-mcp-config``: the target repo's own ``.claude`` settings
-  (hooks!) and ``.mcp.json`` servers are untrusted repo content and are not loaded.
+- no role gets a shell or web tool. Read-only = ``--tools Read,Glob,Grep`` +
+  ``--permission-mode dontAsk``; the coder adds ``Edit,Write`` + ``acceptEdits``;
+- ``--restricted`` confines the file tools to the working directory, ignores user, project and
+  local settings (so the target repo's hooks never run) and protects tool-configuration
+  files; ``--strict-mcp-config`` skips its ``.mcp.json`` servers;
+- ``--settings`` still applies under ``--restricted`` and denies secret files and ``.git``.
 """
 
 from __future__ import annotations
@@ -29,6 +31,41 @@ from orch.backends.base import (
 from orch.proc import CommandNotFoundError, run_process
 
 READ_ONLY_TOOLS = "Read,Glob,Grep"
+EDIT_TOOLS = f"{READ_ONLY_TOOLS},Edit,Write"
+
+# Secret-looking files, at any depth: never read or written by an agent.
+SECRET_FILE_GLOBS = (
+    ".env*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    ".npmrc",
+    ".pypirc",
+    "credentials",
+    "credentials.json",
+    "secrets.yml",
+    "secrets.yaml",
+    "secrets.json",
+    "secrets.toml",
+)
+# In a worktree `.git` is a file pointing at the real repository: never to be rewritten.
+NO_EDIT_GLOBS = (".git", ".git/**")
+
+CONFINEMENT_SETTINGS: dict[str, Any] = {
+    "permissions": {
+        "deny": [
+            *(f"Read({g})" for g in SECRET_FILE_GLOBS),
+            *(f"Edit({g})" for g in SECRET_FILE_GLOBS),
+            *(f"Edit({g})" for g in NO_EDIT_GLOBS),
+        ],
+        "blockReadsOutsideWorkingDirectories": True,
+        "blockWritesOutsideWorkingDirectories": True,
+    }
+}
 
 
 class ClaudeCodeBackend:
@@ -47,16 +84,20 @@ class ClaudeCodeBackend:
             "json",
             "--model",
             request.model,
-            "--setting-sources",
-            "user",
+            "--restricted",
             "--strict-mcp-config",
+            "--settings",
+            json.dumps(CONFINEMENT_SETTINGS, separators=(",", ":")),
+            # Nobody is there to answer a prompt: whatever would prompt is denied.
+            "--permission-prompts",
+            "none",
         ]
         if request.effort:
             argv += ["--effort", request.effort]
         if request.mode == "read_only":
             argv += ["--tools", READ_ONLY_TOOLS, "--permission-mode", "dontAsk"]
         else:
-            raise NotImplementedError("edit mode for claude_code arrives in milestone 4")
+            argv += ["--tools", EDIT_TOOLS, "--permission-mode", "acceptEdits"]
         if request.output_schema is not None:
             argv += ["--json-schema", json.dumps(request.output_schema, separators=(",", ":"))]
         if request.resume_session_id:

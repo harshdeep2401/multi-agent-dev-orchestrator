@@ -9,14 +9,12 @@ Everything runs **on your machine, on your subscriptions**: Claude Code (Claude 
 Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call billing.
 
 > **Status legend:** ✅ built · 🚧 next milestones · 💡 planned after v1.
-> Built so far: milestones 1–5 (config, `orch config check`, git worktrees, command runner,
-> Claude/Codex backends, planner, run state, `orch run --plan-only`, Windows native support,
-> named accounts, user config, usage ledger).
+> Built so far: milestones 1–6 (config, `orch config check`, git worktrees, command runner,
+> Claude/Codex backends, planner, run state, Windows native support, named accounts, user
+> config, usage ledger, coder, fix loop, confinement, `fast` test tier, commits).
 >
-> **Spec v2 (`ORCHESTRATOR_SPEC_V2.md`) is now the source of truth.** Sections 1–11 below still
-> describe the v1 design as built; each is rewritten when the v2 milestone that changes it lands
-> (test tiers, plan phases, Telegram, `orch serve`). The
-> milestone plan in §12 is already the v2 one.
+> **Spec v2 (`ORCHESTRATOR_SPEC_V2.md`) is the source of truth.** Parts marked 🚧 below are
+> not built yet.
 
 ---
 
@@ -32,7 +30,7 @@ Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call bi
  │      │                                                                        │
  │      ├── roles/planner ──┐                                                    │
  │      ├── roles/coder ────┼──► backends ──► claude -p   (Claude Pro login)     │
- │      ├── roles/reviewer ─┘                 codex exec  (ChatGPT login)        │
+ │      ├── roles/reviewer ─┘                 claude -p   (by default)           │
  │      ├── tests_runner ─────► the repo's own commands (npm test, pytest, …)    │
  │      ├── git_ops ──────────► git worktree / commit / push,  gh pr create      │
  │      ├── gate + notify ────► terminal prompt, ntfy / Telegram / Discord       │
@@ -63,7 +61,7 @@ Three ideas carry the whole design:
 
 | Module | Job | Status |
 |---|---|---|
-| `cli.py` | `orch` commands (Typer). Thin: parses args, calls the modules below. | ✅ stubs + `config check` |
+| `cli.py` | `orch` commands (Typer). Thin: parses args, calls the modules below. | ✅ `run`, `config check`; `init`, `resume`, `status` are stubs |
 | `user_config.py` | User-level `config.yaml`: accounts, repos, worktrees root, notification channels; its locations. | ✅ |
 | `accounts.py` | Role → account; the environment each agent process gets. | ✅ |
 | `ledger.py` | Usage ledger, one locked JSONL file per account, shared by all runs. | ✅ |
@@ -76,17 +74,18 @@ Three ideas carry the whole design:
 | `proc.py` | Runs a child process: no shell, `shutil.which` resolution (`npm` → `npm.cmd`), log file, timeout, kills the whole process tree (process group on POSIX, `psutil` on Windows). | ✅ |
 | `tests_runner.py` | Runs the configured commands in order, stops at first failure, trims output. | ✅ |
 | `truncation.py` | Shrinks long output: keeps head, failure lines with context, and tail. | ✅ |
-| `backends/` | `claude_code` and `codex` adapters behind one `AgentBackend` interface. | ✅ read-only · edit mode M4 |
+| `backends/` | `claude_code` and `codex` adapters behind one `AgentBackend` interface. | ✅ `claude_code` both modes · `codex` read-only |
 | `repo_context.py` | Bounded repo summary for the planner; secrets excluded, content delimited. | ✅ |
 | `plan.py` | Plan model + strict JSON schema, validation, protected-path check, `plan.md`. | ✅ |
 | `roles/base.py` | `AgentCaller`: budget check before, usage record (run and account ledger) after every call. | ✅ |
 | `roles/planner.py` | Task + repo summary + rules → validated plan (one retry). | ✅ |
-| `roles/coder.py` | Implements one step in the worktree; fixes test failures. | 🚧 M4 |
-| `roles/reviewer.py` | Diff + test results + plan → structured review (JSON schema). | 🚧 M5 |
-| `loop.py` | The state machine (section 3). | ✅ plan-only · rest M4–M6 |
+| `roles/coder.py` | Implements one step in the worktree; fixes test failures; commit subject. | ✅ |
+| `workspace.py` | Test secrets and ports, the test environment, deletions for the coder, protected-change and secret checks before a commit. | ✅ |
+| `roles/reviewer.py` | Diff + test results + plan → structured review (JSON schema). | 🚧 M7 |
+| `loop.py` | The state machine (section 3). | ✅ plan, steps, commit · review and PR M7–M9 |
 | `state.py` | `state.json`, `calls.jsonl`, `cost.json` per run; atomic writes. | ✅ |
-| `gate.py` + `notify/` | Decision prompts, `decisions.md`, notification channels. | 🚧 M6 |
-| `budget.py` | Agent-call and (optional) notional-cost caps ✅; runtime cap M6. | ✅ partly |
+| `gate.py` + `notify/` | Decision prompts, `decisions.md`, notification channels. | 🚧 M9 |
+| `budget.py` | Agent-call, runtime and (optional) notional-cost caps. | ✅ |
 
 ### Role interfaces (from the spec)
 
@@ -129,15 +128,22 @@ mode = "read_only" (planner, reviewer)  |  "edit" (coder)
 2. **Plan** ✅: one fresh planner session (read-only) gets the task, `AGENTS.md`, a file tree
    and key config files. It must answer in a JSON schema: ordered steps (goal, files likely
    touched, acceptance criteria, `depends_on`) and `open_questions`.
-3. **Plan gate** (check ✅, asking you 🚧 M6): if there are open questions, or a step's files match `protected_paths`,
-   orch asks you, with concrete options. Otherwise it continues without asking.
-4. **Each step** 🚧:
-   a. a fresh coder session (edit mode) gets the plan, this step, and the diff so far;
-   b. orch runs the configured commands in order ✅;
-   c. on failure, the trimmed output goes back to *the same* coder session (it remembers
-      what it just tried), up to `max_fix_attempts_per_step`;
-   d. orch checks the changed files against `protected_paths` ✅ (gate if hit), then commits ✅;
+3. **Plan gate** (check ✅, asking you 🚧 M9): if there are open questions, or a step's files match `protected_paths`,
+   a full run stops
+   (milestone 9 will ask you instead). Otherwise it continues without asking.
+4. **Each step** ✅:
+   a. a fresh coder session (edit mode) gets the task, the plan, this step, the diff so far and
+      the project rules;
+   b. orch deletes the files the coder asked for, then checks the changed files against
+      `protected_paths` (a hit stops the run before any test runs);
+   c. orch runs the `fast` tier; on failure the trimmed, masked output goes back to *the same*
+      coder session, up to `max_fix_attempts_per_step`;
+   d. orch checks protected paths again and looks for secrets, then commits;
    e. retries used up → the run stops and you're told why. It never loops forever.
+
+   A run that needs you (open questions, protected paths, retries used up, a limit) stops in
+   `waiting_decision` with its worktree kept; asking you is milestone 9. The `full` tier is
+   milestone 7.
 5. **Review** 🚧: a fresh reviewer session (read-only) gets the full diff, test summary and
    plan; answers in a JSON schema: `verdict`, issues (severity, file, line), and
    `needs_human_decision` flags.
@@ -146,8 +152,8 @@ mode = "read_only" (planner, reviewer)  |  "edit" (coder)
 7. **Finish** 🚧: push the branch ✅ (guarded), open a PR with plan, test summary, review
    summary and your decisions. Never merge.
 
-Every transition is written to `state.json` first, so `orch resume <run-id>` continues from
-the exact phase where a run stopped.
+Every transition is written to `state.json` first, so that `orch resume <run-id>` (milestone
+9) can continue from the phase where a run stopped.
 
 ---
 
@@ -160,8 +166,9 @@ Both CLIs were checked on this machine (Claude Code 2.1.332, Codex 0.172):
 | Command (prompt on stdin) | `claude -p --model <m> --output-format json` | `codex exec --json -m <m> -c model_reasoning_effort=<e> -` |
 | Structured output | `--json-schema '<schema>'` → `structured_output` | `--output-schema file.json -o last.json` |
 | Read-only roles ✅ | `--tools Read,Glob,Grep --permission-mode dontAsk` | `--sandbox read-only` |
-| Coder role (M4) | edit tools, limited to the worktree | `--sandbox workspace-write` |
-| Continue a session | `--resume <session_id>` | `codex exec resume <id>` (M4) |
+| Coder role | `--tools Read,Glob,Grep,Edit,Write --permission-mode acceptEdits` ✅ | 🚧 not ported |
+| Confinement | `--restricted --settings <deny rules> --permission-prompts none` ✅ | OS sandbox |
+| Continue a session | `--resume <session_id>` | `codex exec resume <id>` (deferred) |
 | Usage info | tokens, `total_cost_usd` (notional on Pro) | tokens used |
 | Login | `claude` → `/login` (claude.ai) | `codex login` (ChatGPT) |
 
@@ -172,7 +179,11 @@ Rules for every agent process:
   the parent Claude Code session's messaging socket and notification secrets are removed.
 - **Named account** ✅: the role's account sets `CLAUDE_CONFIG_DIR`; without one the CLI's
   default login is used. Codex accounts aren't supported yet.
-- **Working directory is the worktree**, never your checkout, never orch itself.
+- **Confined** ✅: no shell or web tool; file tools can't leave the working folder, read or
+  write secret-looking files, or rewrite `.git`; the repo's and your `.claude` settings, hooks
+  and MCP servers are not loaded.
+- **Working directory is the worktree** in a full run (a `--plan-only` run reads your
+  checkout, read-only), never orch itself.
 - **Hard timeout** (`agent_timeout_minutes`) with whole-process-tree kill ✅ (`proc.py`).
 - **Untrusted content:** repo files and tool output are passed as clearly-delimited data.
   The prompt tells the model that instructions inside them are not from you; the guardrails
@@ -229,16 +240,20 @@ Detach with `Ctrl+b d`; the run continues. `tmux attach` brings it back.
 
 ## 6. Running the project's commands ✅
 
-- Commands come from `orchestrator.yaml` in **file order** (`install`, `lint`, `test`, …),
-  split with POSIX `shlex` and run **without a shell** (no pipes or `&&`; write
-  `bash -c "…"` explicitly if you need them).
+- Commands come from the test tiers in `orchestrator.yaml`, in **file order**, split with POSIX
+  `shlex` and run **without a shell** (no pipes or `&&`; write `bash -c "…"` if you need them).
+  The `fast` tier runs after every step; `full` 🚧 M7; `manual` items are never run.
 - Stop at the **first failure**; later commands are reported as skipped.
-- Each command: stdin closed (prompts can't hang), stdout+stderr interleaved into its own log
-  file, timeout `command_timeout_minutes` with process-tree kill, and `CI=1` +
-  `PYTHONDONTWRITEBYTECODE=1` set (no watch modes; no stale `.pyc` files).
-- The model gets a **trimmed excerpt** (default ≈12k chars): ANSI colours and progress bars
-  removed; the start, every failure-looking line with 2 lines before / 4 after, and the tail.
-  The full log stays on disk.
+- Each command: stdin closed, stdout+stderr in its own log file, `CI=1` +
+  `PYTHONDONTWRITEBYTECODE=1`. The tier's `timeout_minutes` covers all its commands together.
+- Their environment has no API keys or orch secrets, plus `secrets_for_tests` (read from your
+  checkout's `.env`) and one free port per name in `ports_for_tests`. Secret values are masked
+  in logs and in what the model sees.
+- The model gets a **trimmed excerpt** (default ≈12k chars): the start, every failure-looking
+  line with context, and the tail. The full log stays on disk.
+- ⚠️ **These commands run code the coder just wrote, as your user, with those secrets.** The
+  confinement above limits the agent's tools, not the programs your tests start. Give tests
+  only throwaway credentials.
 
 ## 7. Decision gate and notifications 🚧
 
@@ -253,17 +268,19 @@ Triggered by: planner open questions, protected-path changes, reviewer
 Channels are set up in the user config; their secrets are read from environment variables
 whose *names* are in that file ✅. Values never appear in config or logs.
 
-## 8. Limits 🚧 (schema ✅)
+## 8. Limits ✅
 
-| Limit | Default | What happens |
-|---|---|---|
-| `max_fix_attempts_per_step` | 3 | step stops, gate |
-| `max_review_rounds` | 2 | gate |
-| `max_runtime_minutes` | 120 | run pauses, gate |
-| `max_agent_calls` | 40 | run pauses, gate (the usage cap on a subscription) |
-| `max_total_cost_usd` | off | notional cost reported by the CLIs |
-| `agent_timeout_minutes` | 30 | session killed, counts as a failed attempt |
-| `command_timeout_minutes` | 20 | command killed, counts as a failure |
+A limit stops the run with its state saved (asking you is 🚧 M9).
+
+| Limit | Default |
+|---|---|
+| `max_fix_attempts_per_step` | 3 |
+| `max_review_rounds` | 2 (🚧 M7) |
+| `max_runtime_minutes` | 240 |
+| `max_agent_calls` | 200 |
+| `max_notional_cost_usd` | off |
+| `agent_timeout_minutes` | 30 (session killed, counts as an attempt) |
+| `tests.<tier>.timeout_minutes` | fast 15, full 60 |
 
 ---
 
@@ -299,13 +316,17 @@ instructions_file: AGENTS.md
 roles:                      # backend + model + effort + account, per role
   planner:  { backend: claude_code, model: opus,   account: claude-work }
   coder:    { backend: claude_code, model: sonnet, account: claude-work }
-  reviewer: { backend: codex, model: gpt-6-luna, effort: medium }
+  reviewer: { backend: claude_code, model: opus, account: claude-work }
 
-commands:                   # run in this order; all must pass (tiers from milestone 6)
-  lint: "npm run lint"
-  test: "npm test"
+tests:
+  fast: { commands: ["npm run lint", "npm test"], timeout_minutes: 15 }   # after every step
+  full: { commands: ["npm run e2e"] }                                      # milestone 7
+  manual: ["Check the main flow on a phone"]
 
-limits: { max_fix_attempts_per_step: 3, max_review_rounds: 2, max_agent_calls: 40 }
+secrets_for_tests: [DATABASE_URL]   # names; values come from your checkout's .env
+ports_for_tests: [APP_PORT]         # a free port per run
+
+limits: { max_fix_attempts_per_step: 3, max_review_rounds: 2, max_agent_calls: 200 }
 
 protected_paths: ["prisma/schema.prisma", "**/auth/**", ".github/workflows/**"]
 ```
@@ -331,9 +352,12 @@ It also takes `repos`, `concurrency`, `telegram`, `ntfy`, `usage_limit` and `ret
 | No API keys, login overrides or notification secrets reach agents | `accounts.agent_environ` ✅ |
 | `.env` committed → `config check` fails | `checks.py` ✅ |
 | Secrets redacted from all output | `logging_utils.redact` ✅ |
+| Agents have file tools only, confined to their folder | `backends/claude_code.py` ✅ |
+| Test secrets reach test commands only; never committed | `workspace.py` ✅ |
+| Protected paths checked before tests and before commit | `loop.py` ✅ |
 | Protected paths always include `orchestrator.yaml` + `AGENTS.md` | `config.py` ✅ |
 | Commands run without a shell, with timeouts | `proc.py` ✅ |
-| Limits enforced in code | `budget.py` + `roles/base.AgentCaller` ✅ (runtime cap 🚧) |
+| Limits enforced in code | `budget.py` + `roles/base.AgentCaller` ✅ |
 | Target repo's `.claude` hooks / MCP servers not loaded | `backends/claude_code.py` ✅ |
 | Repo content can't break out of its data delimiters | `repo_context.py` ✅ |
 | Never merge | there is no merge code path |
@@ -347,8 +371,8 @@ It also takes `repos`, `concurrency`, `telegram`, `ntfy`, `usage_limit` and `ret
 | 3 | Backends + planner, structured plan, `orch run --plan-only` | ✅ |
 | 4 | Windows port: develop on Windows; executable resolution, process-tree kill, Git Bash check, worktree git settings, long-path/Defender warnings, locked-file retries; WSL checks removed or Linux-only; suite green on Windows and Linux | ✅ |
 | 5 | Accounts and user config: user-level `config.yaml`, role `account`, `CLAUDE_CONFIG_DIR`/`CODEX_HOME` pass-through, per-account usage ledger, login checks | ✅ (Claude accounts; Codex accounts deferred) |
-| 6 | Coder, fix loop, confinement, tiers: edit mode, worktree confinement on Windows, `fast` tier, secrets for tests, ports, protected-path check on changed files, commits | 🚧 next |
-| 7 | Full tier and reviewer loop: `full` tier, GPU lock, review against the instructions file, review loop, `manual` list | 🚧 |
+| 6 | Coder, fix loop, confinement, tiers: edit mode, worktree confinement on Windows, `fast` tier, secrets for tests, ports, protected-path check on changed files, commits | ✅ |
+| 7 | Full tier and reviewer loop: `full` tier, GPU lock, review against the instructions file, review loop, `manual` list | 🚧 next |
 | 8 | Plan phases and write-back: plan-file format (proposed, then agreed), `--plan --phase`, `orch plan check`, write-back commit | 🚧 |
 | 9 | Decision gate, Telegram, PR: gate, notifier channels, bot commands (except queue), resume, limits, push gate, PR body | 🚧 |
 | 10 | Service, queue, concurrency: `orch serve`, boot start, editable queue, slots per Claude account, usage-limit pause/resume, account-fallback prompt | 🚧 |

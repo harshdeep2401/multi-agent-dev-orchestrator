@@ -1,21 +1,24 @@
 # orch: multi-agent dev orchestrator
 
 `orch` automates an AI development loop on any git repository, using **your subscriptions**
-(Claude Pro via Claude Code, ChatGPT via Codex). No API keys.
+(Claude Pro via Claude Code). No API keys. A Codex (ChatGPT) backend exists for read-only
+roles but is out of scope for now.
 
 1. **Planner** (Claude Opus by default) turns a task into a structured, step-by-step plan.
 2. **Coder** (Claude Sonnet) implements each step on an `orch/…` branch in a separate worktree.
 3. **Tests** run using the commands in the target repo's `orchestrator.yaml`; failures go back
    to the coder.
-4. **Reviewer** (Codex `gpt-6-luna`) reviews the diff and the test results.
+4. **Reviewer** (Claude Opus by default) reviews the diff and the test results.
 5. A **decision gate** pings you only when a human decision is needed.
 6. When everything passes it opens a pull request. It never merges.
 
 How it all fits together: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 Design decisions beyond the spec: [`DECISIONS.md`](DECISIONS.md).
+Where the next milestone starts: [`HANDOFF.md`](HANDOFF.md).
 
-> Status: **milestones 1–5 done.** `orch config check` and `orch run --plan-only` work, on
-> Windows natively and on Linux. The full `orch run` (coding, review, PR) arrives in milestones 6–9.
+> Status: **milestones 1–6 done.** `orch run` plans, codes, tests and commits on an `orch/…`
+> branch, and `orch config check` and `--plan-only` work. Review, push and the PR arrive in
+> milestones 7–9, so check the branch and push it yourself.
 
 ## Setup (Windows 10/11 native; Linux also works)
 
@@ -62,14 +65,25 @@ Then pick one per role in the repo's `orchestrator.yaml`, e.g.
 
 ## Use
 
-In the target repository, add `orchestrator.yaml` and `AGENTS.md`, then:
+In the target repository, add `AGENTS.md` and an `orchestrator.yaml`:
+
+```yaml
+project_name: my-app
+tests:
+  fast:
+    commands: ["npm ci", "npm test"]   # run after every step; no shell
+secrets_for_tests: [DATABASE_URL]      # optional; values from this repo's .env
+```
+
+Test commands run code the agent just wrote, as your Windows user, with those secrets. Use
+throwaway credentials. Then:
 
 ```bash
 orch config check                # validate config, logins, CLIs and commands
 orch run "add a dark-mode toggle"
 orch run --plan-only "…"         # planner only, no code changes
-orch resume <run-id>             # continue after a decision gate
-orch status [run-id]
+orch resume <run-id>             # not built yet
+orch status [run-id]             # not built yet
 ```
 
 ## Development

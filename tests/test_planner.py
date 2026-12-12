@@ -20,7 +20,7 @@ from .fakes import VALID_PLAN, FakeBackend, fails, returns_plan
 NOW = datetime(2026, 11, 30, 9, 0, 0)
 CONFIG = parse_config(
     "project_name: demo\n"
-    "commands:\n  lint: ruff check .\n  test: pytest -q\n"
+    "tests: {fast: {commands: [ruff check ., pytest -q]}}\n"
     "protected_paths: ['**/auth/**']\n"
     "roles:\n  planner: {backend: claude_code, model: claude-opus-5-5, effort: high}\n"
 )
@@ -56,8 +56,8 @@ def _planner(tmp_path: Path, backend: FakeBackend, max_calls: int = 40) -> tuple
 def test_prompt_contents() -> None:
     prompt = build_prompt("  Add CSV export  ", CONTEXT, CONFIG)
     assert "<task>\nAdd CSV export\n</task>" in prompt
-    assert "- lint: `ruff check .`" in prompt
-    assert "- test: `pytest -q`" in prompt
+    assert "- `ruff check .`" in prompt
+    assert "- `pytest -q`" in prompt
     assert "`**/auth/**`" in prompt
     assert "`orchestrator.yaml`" in prompt  # always protected
     assert "Always write tests first." in prompt

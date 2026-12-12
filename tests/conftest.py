@@ -20,11 +20,11 @@ FULL_CONFIG = textwrap.dedent(
       coder:    { backend: claude_code, model: claude-sonnet-5-5 }
       reviewer: { backend: codex,       model: gpt-6-luna, effort: medium }
 
-    commands:
-      install: "npm ci"
-      lint:    "npm run lint"
-      test:    "npm test"
-      build:   "npm run build"
+    tests:
+      fast:
+        commands: ["npm ci", "npm run lint", "npm test"]
+      full:
+        commands: ["npm run build"]
 
     limits:
       max_fix_attempts_per_step: 3
@@ -43,8 +43,7 @@ FULL_CONFIG = textwrap.dedent(
 MINIMAL_CONFIG = textwrap.dedent(
     """\
     project_name: tiny
-    commands:
-      test: "python -m pytest"
+    tests: { fast: { commands: ["python -m pytest"] } }
     """
 )
 
@@ -55,9 +54,17 @@ needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not inst
 def isolated_user_dirs(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> Path:
-    """No test reads your real user config or writes to your real usage ledger."""
+    """No test reads your real user config, writes your usage ledger or your home folder."""
     home = tmp_path_factory.mktemp("user-dirs")
-    for variable in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+    # HOME/USERPROFILE: run worktrees default to ~/orch-worktrees.
+    for variable in (
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+    ):
         monkeypatch.setenv(variable, str(home / variable))
     monkeypatch.delenv("ORCH_CONFIG", raising=False)
     return home

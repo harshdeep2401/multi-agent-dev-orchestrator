@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import shlex
-from collections.abc import Mapping
+import time
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from orch.logging_utils import redact, redact_file
 from orch.proc import CommandNotFoundError, read_log, run_process
 from orch.truncation import DEFAULT_MAX_CHARS, truncate_output
 
@@ -82,7 +84,10 @@ class TestRunner(Protocol):
 
 
 class SubprocessTestRunner:
-    """Runs each command without a shell, with a per-command timeout and a log file each."""
+    """Runs each command without a shell, one log file each, within one timeout for the run.
+
+    ``secrets`` are masked in the log files and excerpts, so they never reach a model.
+    """
 
     __test__ = False
 
@@ -93,11 +98,13 @@ class SubprocessTestRunner:
         log_dir: Path,
         timeout_s: float,
         max_excerpt_chars: int = DEFAULT_MAX_CHARS,
+        secrets: Iterable[str] = (),
     ) -> None:
         self.env = {**COMMAND_ENV_DEFAULTS, **env}
         self.log_dir = log_dir
         self.timeout_s = timeout_s
         self.max_excerpt_chars = max_excerpt_chars
+        self.secrets = tuple(secrets)
 
     def run(self, commands: Mapping[str, str], workdir: Path, label: str = "") -> TestResult:
         """Run ``commands`` (name -> command line) in order in ``workdir``.
@@ -106,22 +113,30 @@ class SubprocessTestRunner:
         """
         outcomes: list[CommandOutcome] = []
         names = list(commands)
+        deadline = time.monotonic() + self.timeout_s
         for index, name in enumerate(names):
-            outcome = self._run_one(index, name, commands[name], workdir, label)
+            remaining = max(deadline - time.monotonic(), 0.0)
+            outcome = self._run_one(index, name, commands[name], workdir, label, remaining)
             outcomes.append(outcome)
             if not outcome.passed:
                 return TestResult(tuple(outcomes), skipped=tuple(names[index + 1 :]))
         return TestResult(tuple(outcomes))
 
     def _run_one(
-        self, index: int, name: str, command: str, workdir: Path, label: str
+        self,
+        index: int,
+        name: str,
+        command: str,
+        workdir: Path,
+        label: str,
+        timeout_s: float,
     ) -> CommandOutcome:
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
         log_path = self.log_dir / f"{label}{index + 1:02d}-{safe_name}.log"
         argv = shlex.split(command)
         try:
             result = run_process(
-                argv, cwd=workdir, env=self.env, timeout_s=self.timeout_s, log_path=log_path
+                argv, cwd=workdir, env=self.env, timeout_s=timeout_s, log_path=log_path
             )
         except CommandNotFoundError as exc:
             log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -129,7 +144,11 @@ class SubprocessTestRunner:
             return CommandOutcome(
                 name, command, NOT_FOUND_EXIT, 0.0, False, log_path, excerpt=str(exc)
             )
-        text = read_log(log_path)
+        finally:
+            # Also on Ctrl+C: never leave an unmasked secret on disk.
+            if log_path.exists():
+                redact_file(log_path, self.secrets)
+        text = redact(read_log(log_path), self.secrets)
         if result.timed_out:
             text += f"\n[orch: killed after {self.timeout_s:.0f}s timeout]"
         return CommandOutcome(

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 # read_only: may read files and search, never edit or run commands that write.
-# edit: may change files inside the workdir (the coder, milestone 4).
+# edit: may change files inside the workdir (the coder).
 Mode = Literal["read_only", "edit"]
 
 # Seen when a subscription's usage window is used up. Only checked on failed calls, so a

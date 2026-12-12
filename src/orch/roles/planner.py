@@ -68,7 +68,7 @@ class PlannerError(Exception):
 
 
 def build_prompt(task: str, context: RepoContext, config: OrchestratorConfig) -> str:
-    commands = "\n".join(f"  - {name}: `{cmd}`" for name, cmd in config.commands.items())
+    commands = "\n".join(f"  - `{cmd}`" for cmd in config.tests.fast.commands)
     protected = "\n".join(f"  - `{p}`" for p in config.effective_protected_paths)
     return PROMPT.format(
         commands=commands,

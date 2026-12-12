@@ -37,9 +37,11 @@ class CodexBackend:
 
     def build_argv(self, request: AgentRequest, schema_path: Path, last_path: Path) -> list[str]:
         if request.mode != "read_only":
-            raise NotImplementedError("edit mode for codex arrives in milestone 4")
+            raise NotImplementedError(
+                "the codex backend is read-only (not ported to edit mode yet)"
+            )
         if request.resume_session_id:
-            raise NotImplementedError("resuming codex sessions arrives in milestone 4")
+            raise NotImplementedError("resuming codex sessions is not supported yet")
         argv = [
             *self.command,
             "exec",

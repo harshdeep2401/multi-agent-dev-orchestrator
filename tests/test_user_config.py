@@ -113,21 +113,21 @@ def test_load_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 def test_resolve_accounts(tmp_path: Path) -> None:
     user = _accounts(tmp_path, work="claude_code")
     config = parse_config(
-        "project_name: x\ncommands: {test: t}\n"
+        "project_name: x\ntests: {fast: {commands: [t]}}\n"
         "roles: {planner: {backend: claude_code, model: opus, account: work}}\n"
     )
     resolved = resolve_accounts(config, user)
     assert resolved["planner"].name == "work"
     assert resolved["planner"].config_dir == str(tmp_path / "work")
     assert resolved["coder"].name == "default-claude_code"
-    assert resolved["reviewer"].name == "default-codex"
+    assert resolved["reviewer"].name == "default-claude_code"
     assert resolved["reviewer"].config_dir is None
 
 
 def test_resolve_lists_every_problem(tmp_path: Path) -> None:
     user = _accounts(tmp_path, gpt="codex", work="claude_code")
     config = parse_config(
-        "project_name: x\ncommands: {test: t}\nroles:\n"
+        "project_name: x\ntests: {fast: {commands: [t]}}\nroles:\n"
         "  planner: {backend: claude_code, model: m, account: missing}\n"
         "  coder: {backend: claude_code, model: m, account: gpt}\n"
         "  reviewer: {backend: codex, model: m, account: gpt}\n"

@@ -38,7 +38,7 @@ def _translate_segment(segment: str) -> str:
 
 
 @lru_cache(maxsize=512)
-def _compile(pattern: str) -> re.Pattern[str]:
+def _compile(pattern: str, flags: int = 0) -> re.Pattern[str]:
     pattern = normalize(pattern)
     if pattern.endswith("/"):
         pattern += "**"
@@ -50,20 +50,24 @@ def _compile(pattern: str) -> re.Pattern[str]:
             parts.append(".*" if last else "(?:[^/]+/)*")
         else:
             parts.append(_translate_segment(segment) + ("" if last else "/"))
-    return re.compile("".join(parts))
+    return re.compile("".join(parts), flags)
 
 
-def glob_match(pattern: str, path: str) -> bool:
-    return _compile(pattern).fullmatch(normalize(path)) is not None
+def glob_match(pattern: str, path: str, *, ignore_case: bool = False) -> bool:
+    flags = re.IGNORECASE if ignore_case else 0
+    return _compile(pattern, flags).fullmatch(normalize(path)) is not None
 
 
 def protected_hits(paths: Iterable[str], patterns: Iterable[str]) -> dict[str, str]:
-    """Map each path that matches a protected pattern to the first pattern it matched."""
+    """Map each path that matches a protected pattern to the first pattern it matched.
+
+    Ignores case: on Windows and macOS ``agents.md`` and ``AGENTS.md`` are the same file.
+    """
     pattern_list = list(patterns)
     hits: dict[str, str] = {}
     for path in paths:
         for pattern in pattern_list:
-            if glob_match(pattern, path):
+            if glob_match(pattern, path, ignore_case=True):
                 hits[normalize(path)] = pattern
                 break
     return hits

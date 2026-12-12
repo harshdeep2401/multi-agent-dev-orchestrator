@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -23,9 +24,11 @@ from orch.config import (
     ConfigError,
     OrchestratorConfig,
     load_config,
+    named_commands,
 )
 from orch.env import DOTENV_FILENAME, Env
 from orch.user_config import UserConfig, load_user_config, user_config_path
+from orch.workspace import read_test_secrets
 
 PROBE_TIMEOUT_S = 30
 
@@ -195,6 +198,7 @@ def run_checks(
     results += _check_api_keys_absent(env)
     results += _check_dotenv_hygiene(repo_root, probe)
     results += _check_commands(repo_root, config, probe)
+    results += _check_test_secrets(repo_root, config)
     results += _check_notifications(user, env)
     results += _check_repos(user)
     results.append(CheckResult(Status.OK, "worktrees", str(user.worktrees_dir(repo_root))))
@@ -539,17 +543,34 @@ def _check_dotenv_hygiene(repo_root: Path, probe: Probe) -> list[CheckResult]:
 
 def _check_commands(repo_root: Path, config: OrchestratorConfig, probe: Probe) -> list[CheckResult]:
     out: list[CheckResult] = []
-    for name in config.commands:
-        program = config.command_argv(name)[0]
-        is_path = "/" in program or "\\" in program
-        found = (repo_root / program).is_file() if is_path else probe.which(program) is not None
-        label = f"command {name}"
-        if found:
-            out.append(CheckResult(Status.OK, label, config.commands[name]))
-        else:
-            where = "in the repo" if is_path else "on PATH"
-            out.append(CheckResult(Status.FAIL, label, f"{program!r} not found {where}"))
+    for tier, settings in config.tests.tiers():
+        for name, command in named_commands(tier, settings).items():
+            program = shlex.split(command)[0]
+            is_path = "/" in program or "\\" in program
+            found = (repo_root / program).is_file() if is_path else probe.which(program) is not None
+            label = f"command {name}"
+            if found:
+                out.append(CheckResult(Status.OK, label, command))
+            else:
+                where = "in the repo" if is_path else "on PATH"
+                out.append(CheckResult(Status.FAIL, label, f"{program!r} not found {where}"))
     return out
+
+
+def _check_test_secrets(repo_root: Path, config: OrchestratorConfig) -> list[CheckResult]:
+    """Every ``secrets_for_tests`` name has a value in the repo's ``.env``. Names only."""
+    if not config.secrets_for_tests:
+        return []
+    label = "test secrets"
+    try:
+        values = read_test_secrets(repo_root, config.secrets_for_tests)
+    except ConfigError as exc:
+        return [CheckResult(Status.FAIL, label, str(exc))]
+    short = [name for name, value in values.items() if len(value) < 6]
+    if short:
+        detail = f"{', '.join(short)}: too short (under 6 characters) to be masked in logs"
+        return [CheckResult(Status.WARN, label, detail)]
+    return [CheckResult(Status.OK, label, f"set in .env: {', '.join(values)}")]
 
 
 def _check_notifications(user: UserConfig, env: Env) -> list[CheckResult]:

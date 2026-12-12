@@ -122,8 +122,8 @@ def test_all_good(repo: Path) -> None:
         "codex CLI",
         "gh CLI",
         "API keys",
-        "command install",
-        "command build",
+        "command fast-1",
+        "command full-1",
         "notify console",
         "worktrees",
     ]:
@@ -138,7 +138,7 @@ def test_invalid_config_stops_early(tmp_path: Path) -> None:
     probe = FakeProbe()
     results = run_checks(tmp_path, probe, NO_KEYS)
     assert [r.status for r in results] == [Status.FAIL]
-    assert "commands" in results[0].detail
+    assert "tests" in results[0].detail
     assert probe.calls == []
 
 
@@ -151,7 +151,7 @@ def test_missing_config(tmp_path: Path) -> None:
 def test_only_backends_in_use_are_checked(tmp_path: Path) -> None:
     _write(
         tmp_path,
-        "project_name: x\ncommands: {test: python -m pytest}\n"
+        "project_name: x\ntests: {fast: {commands: [python -m pytest]}}\n"
         "roles:\n  reviewer: {backend: claude_code, model: m}\n",
     )
     probe = FakeProbe()
@@ -265,17 +265,17 @@ def test_missing_command_executable(repo: Path) -> None:
     probe = FakeProbe()
     probe.programs["npm"] = None
     names = _by_name(run_checks(repo, probe, NO_KEYS))
-    assert names["command install"].status is Status.FAIL
-    assert "'npm' not found on PATH" in names["command install"].detail
+    assert names["command fast-1"].status is Status.FAIL
+    assert "'npm' not found on PATH" in names["command fast-1"].detail
 
 
 def test_repo_relative_command_path(tmp_path: Path) -> None:
-    _write(tmp_path, "project_name: x\ncommands:\n  test: ./gradlew test\n  lint: ./missing.sh\n")
+    _write(tmp_path, "project_name: x\ntests: {fast: {commands: [./gradlew test, ./missing.sh]}}\n")
     (tmp_path / "gradlew").write_text("", encoding="utf-8")
     names = _by_name(run_checks(tmp_path, FakeProbe(), NO_KEYS))
-    assert names["command test"].status is Status.OK
-    assert names["command lint"].status is Status.FAIL
-    assert "in the repo" in names["command lint"].detail
+    assert names["command fast-1"].status is Status.OK
+    assert names["command fast-2"].status is Status.FAIL
+    assert "in the repo" in names["command fast-2"].detail
 
 
 def test_not_a_git_repo(repo: Path) -> None:
@@ -372,7 +372,7 @@ def _two_accounts(tmp_path: Path) -> tuple[UserConfig, Path, Path]:
 def _account_repo(repo: Path, account: str = "claude-work") -> Path:
     return _write(
         repo,
-        "project_name: x\ncommands: {test: python -m pytest}\nroles:\n"
+        "project_name: x\ntests: {fast: {commands: [python -m pytest]}}\nroles:\n"
         f"  planner: {{backend: claude_code, model: opus, account: {account}}}\n"
         f"  coder: {{backend: claude_code, model: sonnet, account: {account}}}\n"
         f"  reviewer: {{backend: claude_code, model: opus, account: {account}}}\n",
@@ -599,3 +599,23 @@ def test_windows_warnings_do_not_fail_the_check(repo: Path) -> None:
     probe.long_paths = False
     probe.exclusions = None
     assert not has_failures(run_checks(repo, probe, NO_KEYS))
+
+
+def test_missing_test_secret_fails_without_printing_values(repo: Path) -> None:
+    config = (repo / CONFIG_FILENAME).read_text(encoding="utf-8")
+    _write(repo, config + "secrets_for_tests: [DATABASE_URL, API_TOKEN]\n")
+    (repo / ".env").write_text("DATABASE_URL=postgres://secret-value\n", encoding="utf-8")
+    result = _by_name(run_checks(repo, FakeProbe(), NO_KEYS))["test secrets"]
+    assert result.status is Status.FAIL
+    assert "API_TOKEN" in result.detail
+    assert "secret-value" not in result.detail
+
+
+@pytest.mark.parametrize(("value", "status"), [("long-enough", Status.OK), ("abc", Status.WARN)])
+def test_test_secret_present(repo: Path, value: str, status: Status) -> None:
+    config = (repo / CONFIG_FILENAME).read_text(encoding="utf-8")
+    _write(repo, config + "secrets_for_tests: [API_TOKEN]\n")
+    (repo / ".env").write_text(f"API_TOKEN={value}\n", encoding="utf-8")
+    result = _by_name(run_checks(repo, FakeProbe(), NO_KEYS))["test secrets"]
+    assert result.status is status
+    assert value not in result.detail

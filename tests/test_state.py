@@ -119,4 +119,4 @@ def test_budget_notional_cost(tmp_path: Path) -> None:
     state.reported_cost_usd = 5.0
     check_can_call(state, LimitsConfig())
     with pytest.raises(BudgetExceededError, match="notional"):
-        check_can_call(state, LimitsConfig(max_total_cost_usd=5))
+        check_can_call(state, LimitsConfig(max_notional_cost_usd=5))

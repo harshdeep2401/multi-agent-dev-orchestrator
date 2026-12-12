@@ -70,7 +70,8 @@ def test_read_only_argv(tmp_path: Path) -> None:
     assert argv[argv.index("--model") + 1] == "claude-opus-5-5"
     assert argv[argv.index("--tools") + 1] == "Read,Glob,Grep"
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
-    assert argv[argv.index("--setting-sources") + 1] == "user"
+    assert "--restricted" in argv
+    assert argv[argv.index("--permission-prompts") + 1] == "none"
     assert "--strict-mcp-config" in argv
     assert json.loads(argv[argv.index("--json-schema") + 1]) == SCHEMA
     assert "plan it" not in argv  # the prompt goes on stdin
@@ -87,9 +88,22 @@ def test_effort_and_resume(tmp_path: Path) -> None:
     assert "--json-schema" not in argv
 
 
-def test_edit_mode_not_yet(tmp_path: Path) -> None:
-    with pytest.raises(NotImplementedError, match="milestone 4"):
-        ClaudeCodeBackend({}).build_argv(_request(tmp_path, mode="edit"))
+def test_edit_mode_has_file_tools_only(tmp_path: Path) -> None:
+    argv = ClaudeCodeBackend({}).build_argv(_request(tmp_path, mode="edit"))
+    assert argv[argv.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write"
+    assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
+    assert "--restricted" in argv
+    assert "--dangerously-skip-permissions" not in argv
+
+
+@pytest.mark.parametrize("mode", ["read_only", "edit"])
+def test_every_role_is_confined(tmp_path: Path, mode: str) -> None:
+    argv = ClaudeCodeBackend({}).build_argv(_request(tmp_path, mode=mode))
+    permissions = json.loads(argv[argv.index("--settings") + 1])["permissions"]
+    assert permissions["blockReadsOutsideWorkingDirectories"] is True
+    assert permissions["blockWritesOutsideWorkingDirectories"] is True
+    for rule in ("Read(.env*)", "Edit(.env*)", "Read(*.pem)", "Edit(.git)", "Edit(.git/**)"):
+        assert rule in permissions["deny"]
 
 
 def test_registry() -> None:

@@ -25,7 +25,9 @@ Phase = Literal[
     "created",
     "planning",
     "planned",
-    "awaiting_decision",
+    "coding",
+    "testing",
+    "waiting_decision",
     "paused_usage_limit",
     "failed",
     "done",
@@ -40,6 +42,16 @@ class HistoryEntry(BaseModel):
     at: datetime
     phase: Phase
     note: str = ""
+
+
+class StepState(BaseModel):
+    id: int
+    title: str
+    status: Literal["pending", "running", "done"] = "pending"
+    # Coder sessions used so far (first implementation plus fixes).
+    attempts: int = 0
+    session_id: str | None = None
+    commit: str | None = None
 
 
 class RunState(BaseModel):
@@ -59,6 +71,9 @@ class RunState(BaseModel):
     output_tokens: int = 0
     reported_cost_usd: float = 0.0
     error: str | None = None
+    steps: list[StepState] = Field(default_factory=list)
+    # Ports assigned to this run for test commands: variable name -> port.
+    ports: dict[str, int] = Field(default_factory=dict)
     history: list[HistoryEntry] = Field(default_factory=list)
 
 

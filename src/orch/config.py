@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
@@ -51,7 +52,15 @@ _MOVED_KEYS: dict[str, str] = {
     "reasoning_effort": "renamed to `effort`",
     "worktree_root": "now `worktrees_root` in your user config.yaml",
     "notifications": "channels are now configured in your user config.yaml",
+    "commands": "replaced by test tiers: `tests.fast.commands` and `tests.full.commands`",
+    "max_total_cost_usd": "renamed to `max_notional_cost_usd`",
+    "command_timeout_minutes": "now `timeout_minutes` of each tier under `tests`",
 }
+
+# Never injected into test commands, even if listed: they would bill an API.
+_NOT_TEST_SECRETS = frozenset((*API_KEY_ENV_VARS, *AUTH_OVERRIDE_ENV_VARS, *SESSION_ENV_VARS))
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class ConfigError(Exception):
@@ -97,7 +106,7 @@ def _default_coder() -> RoleConfig:
 
 
 def _default_reviewer() -> RoleConfig:
-    return RoleConfig(backend="codex", model="gpt-6-luna", effort="medium")
+    return RoleConfig(backend="claude_code", model="claude-opus-5-5")
 
 
 class RolesConfig(StrictModel):
@@ -112,13 +121,70 @@ class RolesConfig(StrictModel):
 class LimitsConfig(StrictModel):
     max_fix_attempts_per_step: int = Field(default=3, ge=0)
     max_review_rounds: int = Field(default=2, ge=0)
-    max_runtime_minutes: int = Field(default=120, gt=0)
+    max_runtime_minutes: int = Field(default=240, gt=0)
     # Total agent sessions (planner + coder + reviewer) per run: the usage cap on a subscription.
-    max_agent_calls: int = Field(default=40, gt=0)
+    max_agent_calls: int = Field(default=200, gt=0)
     # Notional cost as reported by the CLIs. Off by default: a subscription isn't billed per call.
-    max_total_cost_usd: float | None = Field(default=None, gt=0)
+    max_notional_cost_usd: float | None = Field(default=None, gt=0)
     agent_timeout_minutes: int = Field(default=30, gt=0)
-    command_timeout_minutes: int = Field(default=20, gt=0)
+
+
+# --------------------------------------------------------------------------- tests
+
+# Only native execution exists; `wsl` is reserved for later.
+Runner = Literal["native"]
+
+
+class TierConfig(StrictModel):
+    """One test tier: commands run in order, all must pass."""
+
+    commands: list[NonEmptyStr] = Field(min_length=1)
+    # For the whole tier, not per command.
+    timeout_minutes: int = Field(gt=0)
+    runner: Runner | None = None
+
+    @model_validator(mode="after")
+    def _commands_parse(self) -> TierConfig:
+        for command in self.commands:
+            try:
+                argv = shlex.split(command)
+            except ValueError as exc:
+                raise ValueError(f"command cannot be parsed ({exc}): {command!r}") from exc
+            if not argv:
+                raise ValueError("a command is empty")
+        return self
+
+
+class FastTierConfig(TierConfig):
+    timeout_minutes: int = Field(default=15, gt=0)
+
+
+class FullTierConfig(TierConfig):
+    timeout_minutes: int = Field(default=60, gt=0)
+    # Takes a machine-wide lock (milestone 7).
+    gpu: bool = False
+
+
+class TestsConfig(StrictModel):
+    __test__ = False  # not a pytest test class
+
+    # Run after every step; must pass to commit it.
+    fast: FastTierConfig
+    full: FullTierConfig | None = None
+    # Never run by orch; listed in the PR as not done.
+    manual: list[NonEmptyStr] = Field(default_factory=list)
+    runner: Runner = "native"
+
+    def tiers(self) -> list[tuple[str, TierConfig]]:
+        found: list[tuple[str, TierConfig]] = [("fast", self.fast)]
+        if self.full is not None:
+            found.append(("full", self.full))
+        return found
+
+
+def named_commands(tier: str, config: TierConfig) -> dict[str, str]:
+    """``{"fast-1": "npm run lint", ...}`` in file order, for the command runner."""
+    return {f"{tier}-{n}": command for n, command in enumerate(config.commands, 1)}
 
 
 def _ensure_repo_relative(value: str, what: str) -> str:
@@ -135,10 +201,30 @@ class OrchestratorConfig(StrictModel):
     base_branch: NonEmptyStr = "main"
     instructions_file: NonEmptyStr = "AGENTS.md"
     roles: RolesConfig = Field(default_factory=RolesConfig)
-    # Ordered: commands run top to bottom and all must pass.
-    commands: dict[NonEmptyStr, NonEmptyStr] = Field(min_length=1)
+    tests: TestsConfig
+    # Names only. Read from the repo's .env and given to test commands, never to agents.
+    secrets_for_tests: list[NonEmptyStr] = Field(default_factory=list)
+    # Each run gets its own free port for every name, set for test commands.
+    ports_for_tests: list[NonEmptyStr] = Field(default_factory=list)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     protected_paths: list[NonEmptyStr] = Field(default_factory=list)
+
+    @field_validator("secrets_for_tests", "ports_for_tests")
+    @classmethod
+    def _env_names(cls, value: list[str]) -> list[str]:
+        for name in value:
+            if not _ENV_NAME.fullmatch(name):
+                raise ValueError(f"{name!r} is not an environment variable name (names only)")
+            if name.upper() in _NOT_TEST_SECRETS:
+                raise ValueError(f"{name} can't be given to test commands: orch removes it")
+        return value
+
+    @model_validator(mode="after")
+    def _secrets_are_not_ports(self) -> OrchestratorConfig:
+        both = sorted(set(self.secrets_for_tests) & set(self.ports_for_tests))
+        if both:
+            raise ValueError(f"listed as both a secret and a port: {', '.join(both)}")
+        return self
 
     @field_validator("instructions_file")
     @classmethod
@@ -151,22 +237,6 @@ class OrchestratorConfig(StrictModel):
         for pattern in value:
             _ensure_repo_relative(pattern, "protected_paths entry")
         return value
-
-    @field_validator("commands")
-    @classmethod
-    def _commands_parse(cls, value: dict[str, str]) -> dict[str, str]:
-        for name, command in value.items():
-            try:
-                argv = shlex.split(command)
-            except ValueError as exc:
-                raise ValueError(f"command {name!r} cannot be parsed ({exc}): {command!r}") from exc
-            if not argv:
-                raise ValueError(f"command {name!r} is empty")
-        return value
-
-    def command_argv(self, name: str) -> list[str]:
-        """The argument list for a configured command (run without a shell)."""
-        return shlex.split(self.commands[name])
 
     @property
     def effective_protected_paths(self) -> list[str]:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,8 +70,17 @@ def resolve_accounts(config: OrchestratorConfig, user: UserConfig) -> dict[str, 
     return resolved
 
 
+def stripped_env_vars(user: UserConfig) -> list[str]:
+    """Never passed to any child orch starts: they bill an API or are orch's own secrets."""
+    return [*API_KEY_ENV_VARS, *AUTH_OVERRIDE_ENV_VARS, *SESSION_ENV_VARS, *user.secret_env_vars()]
+
+
 def agent_environ(
-    user: UserConfig, account: Account, base: Mapping[str, str] | None = None
+    user: UserConfig,
+    account: Account,
+    base: Mapping[str, str] | None = None,
+    *,
+    also_remove: Iterable[str] = (),
 ) -> dict[str, str]:
     """Environment for one agent CLI.
 
@@ -83,7 +92,7 @@ def agent_environ(
     if account.config_dir is not None:
         extra[CLAUDE_CONFIG_DIR_ENV] = account.config_dir
     return child_environ(
-        [*API_KEY_ENV_VARS, *AUTH_OVERRIDE_ENV_VARS, *SESSION_ENV_VARS, *user.secret_env_vars()],
+        [*stripped_env_vars(user), *also_remove],
         base=os.environ if base is None else base,
         extra=extra,
     )

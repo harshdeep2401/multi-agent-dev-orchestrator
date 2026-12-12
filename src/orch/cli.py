@@ -9,8 +9,9 @@ import typer
 
 from orch import __version__
 from orch.checks import Status, find_repo_root, has_failures, run_checks
-from orch.config import ConfigError, load_config
-from orch.loop import run_plan_only
+from orch.config import ConfigError, OrchestratorConfig, load_config
+from orch.git_ops import GitError
+from orch.loop import run_plan_only, run_task
 from orch.state import RunStore
 
 app = typer.Typer(
@@ -33,6 +34,9 @@ RepoOption = Annotated[
         dir_okay=True,
     ),
 ]
+
+# The run is waiting for you (a decision or a usage limit), as opposed to having failed.
+EXIT_STOPPED = 3
 
 _STATUS_LABEL = {Status.OK: "[ok]  ", Status.WARN: "[warn]", Status.FAIL: "[FAIL]"}
 
@@ -67,7 +71,7 @@ def main(
 @app.command()
 def init(repo: RepoOption = Path(".")) -> None:
     """Scaffold orchestrator.yaml and an AGENTS.md template in the current repo."""
-    _not_implemented("init", 7)
+    _not_implemented("init", 11)
 
 
 @app.command()
@@ -81,9 +85,10 @@ def run(
     ] = False,
     repo: RepoOption = Path("."),
 ) -> None:
-    """Run the full loop for TASK: plan, code, test, review, open a PR."""
-    if not (plan_only or dry_run):
-        _not_implemented("run (full loop)", 4)
+    """Plan TASK, then code and test it step by step on a new orch/ branch.
+
+    Review and the PR are not built yet: nothing is pushed.
+    """
     root = find_repo_root(repo)
     try:
         config = load_config(root)
@@ -93,6 +98,9 @@ def run(
     if not task.strip():
         typer.echo("The task is empty.", err=True)
         raise typer.Exit(code=1)
+    if not (plan_only or dry_run):
+        _full_run(root, task, config)
+        return
 
     try:
         outcome = run_plan_only(root, task, echo=typer.echo, config=config)
@@ -116,14 +124,47 @@ def run(
     for n, question in enumerate(plan.open_questions, 1):
         typer.echo(f"  ? {n}. {question.question} (recommended: {question.recommendation})")
     if outcome.needs_decision:
-        typer.echo("orch: this plan needs your decision before coding (asked from milestone 6).")
+        typer.echo("orch: this plan needs your decision before coding.")
     typer.echo(f"orch: full plan: {run_dir / 'plan.md'}")
+
+
+def _full_run(root: Path, task: str, config: OrchestratorConfig) -> None:
+    try:
+        outcome = run_task(root, task, echo=typer.echo, config=config)
+    except (ConfigError, GitError) as exc:  # the repo isn't ready; nothing was started
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+    state = outcome.state
+    run_dir = RunStore(root).run_dir(state.run_id)
+    if not outcome.ok:
+        typer.echo(f"orch: stopped ({state.phase}): {outcome.reason}", err=True)
+        if outcome.plan is not None:
+            for n, question in enumerate(outcome.plan.open_questions, 1):
+                typer.echo(f"  ? {n}. {question.question}", err=True)
+                for option in question.options:
+                    typer.echo(f"       - {option}", err=True)
+                typer.echo(f"       recommended: {question.recommendation}", err=True)
+        if state.worktree:
+            typer.echo(f"orch: worktree kept: {state.worktree} ({state.branch})", err=True)
+        typer.echo(f"orch: logs in {run_dir}", err=True)
+        raise typer.Exit(code=1 if state.phase == "failed" else EXIT_STOPPED)
+
+    typer.echo(
+        f"orch: done: {_count(len(outcome.commits), 'commit')} on {state.branch} "
+        f"({_count(state.agent_calls, 'agent call')})"
+    )
+    typer.echo(f"orch: worktree: {state.worktree}")
+    typer.echo("orch: not done: review, push and PR (not built yet); check the branch yourself.")
+    if config.tests.full is not None:
+        typer.echo("orch: not done: the full test tier (not built yet).")
+    for item in config.tests.manual:
+        typer.echo(f"orch: not done (manual): {item}")
 
 
 @app.command()
 def resume(run_id: Annotated[str, typer.Argument(help="Run to continue.")]) -> None:
     """Continue a run that stopped at a decision gate."""
-    _not_implemented("resume", 6)
+    _not_implemented("resume", 9)
 
 
 @app.command()
@@ -131,7 +172,7 @@ def status(
     run_id: Annotated[str | None, typer.Argument(help="Show one run in detail.")] = None,
 ) -> None:
     """Show runs, their state and cost so far."""
-    _not_implemented("status", 6)
+    _not_implemented("status", 9)
 
 
 @config_app.command("check")

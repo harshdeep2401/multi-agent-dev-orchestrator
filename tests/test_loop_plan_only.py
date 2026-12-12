@@ -20,7 +20,9 @@ from .conftest import git, needs_git
 from .fakes import VALID_PLAN, FakeBackend, factory_for, fails, returns_plan
 
 NOW = datetime(2026, 11, 30, 9, 0, 0)
-CONFIG_TEXT = "project_name: demo\ncommands: {test: pytest -q}\nprotected_paths: ['src/api/**']\n"
+CONFIG_TEXT = (
+    "project_name: demo\ntests: {fast: {commands: [pytest -q]}}\nprotected_paths: ['src/api/**']\n"
+)
 
 
 @pytest.fixture

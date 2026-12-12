@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from pathlib import Path
 
 REDACTED = "***REDACTED***"
 
@@ -29,3 +30,11 @@ def redact(text: str, secrets: Iterable[str] = ()) -> str:
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(REDACTED, text)
     return text
+
+
+def redact_file(path: Path, secrets: Iterable[str] = ()) -> None:
+    """Mask secrets in a file in place. Bytes that aren't UTF-8 are kept as they are."""
+    original = path.read_bytes().decode("utf-8", errors="surrogateescape")
+    masked = redact(original, secrets)
+    if masked != original:
+        path.write_bytes(masked.encode("utf-8", errors="surrogateescape"))

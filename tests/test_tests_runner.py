@@ -226,3 +226,20 @@ def test_resolve_executable_finds_cmd_shim(tmp_path: Path) -> None:
     shim.write_text("@echo off\n", encoding="utf-8")
     found = resolve_executable("node_modules/.bin/tsc", tmp_path, os.environ)
     assert Path(found).name.lower() == "tsc.cmd"
+
+
+def test_secrets_are_masked_in_log_and_excerpt(tmp_path: Path) -> None:
+    runner = SubprocessTestRunner(
+        env=dict(os.environ), log_dir=tmp_path / "logs", timeout_s=30, secrets=["hunter2-secret"]
+    )
+    result = runner.run({"leak": py_cmd("print('value hunter2-secret end')")}, tmp_path)
+    [outcome] = result.outcomes
+    assert "value ***REDACTED*** end" in outcome.excerpt
+    assert "hunter2-secret" not in outcome.log_path.read_text(encoding="utf-8")
+
+
+def test_timeout_covers_all_commands_together(tmp_path: Path) -> None:
+    runner = SubprocessTestRunner(env=dict(os.environ), log_dir=tmp_path / "logs", timeout_s=3)
+    sleep = py_cmd("import time; time.sleep(2)")
+    result = runner.run({"a": sleep, "b": sleep}, tmp_path)
+    assert [o.timed_out for o in result.outcomes] == [False, True]
