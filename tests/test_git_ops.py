@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -249,6 +250,9 @@ def test_crlf_checkout_with_autocrlf_true_is_not_dirty(git_repo: Path) -> None:
     assert (git_repo / "README.md").read_bytes() == b"hello\r\n"
     Git(git_repo).ensure_clean()
     # Read with autocrlf=false, the same checkout looks modified: why it is worktree-only.
+    # Git only re-reads a file whose timestamp changed; move it, or the answer depends on timing.
+    stat = (git_repo / "README.md").stat()
+    os.utime(git_repo / "README.md", ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
     assert Git(git_repo, worktree=True).tracked_changes() != []
     path = _new_worktree(git_repo)
     assert (path / "README.md").read_bytes() == b"hello\n"
