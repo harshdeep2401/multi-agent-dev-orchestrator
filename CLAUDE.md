@@ -67,8 +67,8 @@ model call is faked), `scripts/check.py`.
   `.gitattributes`; both clones also set `core.autocrlf=false` locally.
 - `bash` on PATH is `System32\bash.exe` (it starts WSL), not Git Bash.
 - Defender exclusions can only be read as admin, so `config check` warns about them.
-- Full check suite: ~55 s on Windows, ~17 s on Linux. Linux runs in CI; until WSL is cleaned up,
-  also in WSL with `UV_PROJECT_ENVIRONMENT=~/.venvs/orch-linux` (keeps the Windows `.venv` intact).
+- Full check suite: ~55 s on Windows. Linux and macOS are checked only by CI (WSL was cleaned on
+  2026-12-12).
 
 ## Product decisions already made (don't re-ask)
 
@@ -87,9 +87,9 @@ model call is faked), `scripts/check.py`.
   usage limit.
 - **Claude Code only for now** (#49): new work targets `claude_code`; the Codex backend stays as
   built but is not ported or extended until I bring it back into scope.
-- Due now that milestone 4 is committed (ask before deleting): remove from WSL (my request):
-  Claude Code + login, gh, Codex + logins, nvm/node, uv, caches, and the old repo copies under
-  `~/code`. WSL itself stays.
+- WSL cleaned on 2026-12-12 (tools, logins, repo copies). Only the apt `gh` package is left: it
+  needs the sudo password.
+- CI has never run yet: nothing has been pushed to GitHub.
 - Next: milestone 6: coder, fix loop, confinement, tiers.
 
 ## Definition of done for a milestone
