@@ -182,3 +182,19 @@ Checked against the Telegram Bot API and ntfy docs, `gh` 2.106.1 and the real bo
 122. **PR checks show test counts** read from the runner's last "N passed" or "Ran N tests" line, only numbers, not log text.
 123. **Cancel stops a working run before its next agent call or test;** a session already running finishes first.
 124. **Not in this milestone:** asking for a missing test secret through the gate (spec §6.4) is still a config error before the run starts, and usage-limit auto-resume and account fallback are milestone 10. Both need the service.
+
+## Milestone 10: service, queue, concurrency (2026-12-12)
+
+125. **Each run of `orch serve` is a child process** (`python -m orch worker <item>`), not a thread: a crash or cancel touches one run, and `run.lock` shows whether it is alive, also after the service restarts. The child has no timeout (it may wait for you), an exception to "every subprocess has a timeout". It gets the environment minus API keys, login overrides and session sockets; it keeps the notification secrets, as it is orch itself.
+126. **`orch bot` is removed;** `serve` replaces it (#112). Without Telegram, `serve` still runs the queue.
+127. **The queue is `<state dir>/queue.json`** (spec §11.2): waiting items and started ones. Any orch process edits it under a lock. An unreadable file is reported, never overwritten. Ids `q1`, `q2`… are not reused.
+128. **A started item keeps its slot until its run ends** (`done`, `failed`, `cancelled`, `ready_not_pushed`), also while it waits for you, the push question included, or for a usage limit (spec §11.3). A run started by hand counts only while a process works on it, so an old stopped run never blocks the queue. `orch run` itself is not held back by slots.
+129. **A later item may pass a blocked one,** so a busy repo doesn't idle the other account.
+130. **A job that can't start is removed,** with the reason sent to you (dirty checkout, phase not ready, broken config). It is checked when queued too (config, accounts, plan file, phase id), but readiness is checked when it starts, against the base branch.
+131. **Only repos under `repos:` in the user config can be queued from Telegram;** the CLI queues the repo you are in.
+132. **A crashed run is resumed; after three failures without progress it is given up.** On start the service resumes interrupted runs and asks waiting questions again. A run of yours interrupted by hand (`orch run`, then Ctrl+C) is never picked up.
+133. **Usage limits are kept per account in `limits.json`.** While one is noted, no call is made on that account: other runs pause without spending a call. One message when it is found, one when a call works again. `orch resume` tries at once; the service waits the interval.
+134. **A reset time is not read from the CLI's message** (spec §5.3 allows "if reported"): its format hasn't been seen for real, so only `retry_interval_minutes` is used.
+135. **The fallback question is asked by the service, once per run,** after the run has paused, so nothing blocks: if the limit lifts first, the run continues on its own account. Only a button press switches. The run keeps the switch (`account_overrides`), and unfinished coder sessions start afresh, since a session lives in its login's folder. Without Telegram there is no fallback.
+136. **Boot start is a Task Scheduler task** with "run whether logged on or not" (needs the Windows password), triggered at boot and every 5 minutes with `IgnoreNew`, which restarts a stopped service. orch doesn't register it; the README has the commands.
+137. **State files are replaced with a short retry on Windows,** where a file open for reading can't be replaced; the service reads state while runs write it.

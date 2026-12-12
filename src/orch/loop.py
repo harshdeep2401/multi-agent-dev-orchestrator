@@ -46,6 +46,7 @@ from orch.state import (
     atomic_write_json,
     atomic_write_text,
 )
+from orch.usage_limits import UsageLimits
 from orch.user_config import UserConfig, load_user_config
 from orch.work import FULL_FIX, Work
 from orch.workspace import assign_ports, read_test_secrets, redaction_values
@@ -235,6 +236,7 @@ def run_task(
     ledger: UsageLedger | None = None,
     asker: Asker | None = None,
     notifier: Notifier | None = None,
+    on_start: Callable[[str], None] = lambda _: None,
 ) -> RunOutcome:
     """Plan ``task`` and carry out every step on a new ``orch/`` branch in its own worktree.
 
@@ -264,6 +266,7 @@ def run_task(
     state.plan_file, state.plan_phase = brief.plan_path, brief.phase_id
     atomic_write_json(store.path(state.run_id, "brief.json"), asdict(brief))
     registry.remember(repo_root)
+    on_start(state.run_id)
     echo(f"orch: run {state.run_id}")
     run = RunContext(
         store,
@@ -311,10 +314,14 @@ def resume_run(
     ledger: UsageLedger | None = None,
     asker: Asker | None = None,
     notifier: Notifier | None = None,
+    account_overrides: dict[str, str] | None = None,
+    automatic: bool = False,
 ) -> RunOutcome:
     """Continue a run from where it stopped, asking its waiting question again.
 
     It keeps the task and plan phase it started with, whatever the base branch says now.
+    ``account_overrides`` are accounts you agreed to replace; ``automatic`` is the service
+    resuming, which waits out a usage limit instead of trying at once.
     Raises ConfigError, StateError or GitError when there is nothing to continue.
     """
     store = RunStore(repo_root)
@@ -329,6 +336,8 @@ def resume_run(
     config = _for_plan(load_config(repo_root), brief)
     user_config = user_config or load_user_config()
     accounts = resolve_accounts(config, user_config)
+    overrides = {**state.account_overrides, **(account_overrides or {})}
+    accounts = _override(accounts, overrides, user_config)
     secrets = read_test_secrets(repo_root, config.secrets_for_tests)
     worktree = Worktree(
         path=Path(state.worktree),
@@ -358,11 +367,33 @@ def resume_run(
         state.idle_s += max((clock() - state.updated_at).total_seconds(), 0.0)
         state.error = None
         store.clear_cancel(run_id)
-        if state.phase == "paused_usage_limit":
-            run.notify("Resumed after the usage limit.")
+        if overrides != state.account_overrides:
+            state.account_overrides = overrides
+            # A coder session lives in the old account's folder: start new ones.
+            for work in [*state.steps, *state.fixes]:
+                if work.commit is None:
+                    work.session_id = None
+        if not automatic:
+            for account in accounts.values():
+                UsageLimits().retry_now(account.name, clock())
         return worktree
 
     return _drive(run, brief, accounts, secrets, prepare)
+
+
+def _override(
+    accounts: dict[str, Account], overrides: dict[str, str], user: UserConfig
+) -> dict[str, Account]:
+    """Swap the accounts you agreed to replace."""
+    swapped = dict(accounts)
+    for role, account in accounts.items():
+        if (name := overrides.get(account.name)) is None:
+            continue
+        other = user.accounts.get(name)
+        if other is None:
+            raise ConfigError(f"account {name!r} is no longer in your user config")
+        swapped[role] = Account(name, other.backend, other.config_dir)
+    return swapped
 
 
 def _subject(brief: Brief) -> str:
@@ -409,10 +440,11 @@ def _drive(
             except BudgetExceededError as exc:
                 _raise_limit(run, exc)  # raises unless you allow more
     except UsageLimitError as exc:
+        notice = f"Paused, as is every run on this account (`orch resume {state.run_id}`)"
         return stop(
             "paused_usage_limit",
             f"usage limit reached: {exc}",
-            f"Paused (`orch resume {state.run_id}` once it resets)",
+            notice if exc.announce else "",
         )
     except (UserStopped, RunCancelled) as exc:
         state.pending = None

@@ -96,7 +96,8 @@ model call is faked), `scripts/check.py`.
   needs the sudo password.
 - Done: milestone 8 (plan phases, write-back, `orch plan new` / `check`), pushed.
 - Done: milestone 9 (decision gate, Telegram, ntfy, resume, cancel, push gate, PR).
-- Next: milestone 10: `orch serve`, queue, concurrency. Start from `HANDOFF.md`.
+- Done: milestone 10 (`orch serve`, queue, slots, usage-limit pause and account fallback).
+- Next: milestone 11: polish (README, `orch init`, examples). Start from `HANDOFF.md`.
 
 ## Definition of done for a milestone
 

@@ -65,6 +65,13 @@ def resolve_accounts(config: OrchestratorConfig, user: UserConfig) -> dict[str, 
             )
         else:
             resolved[role_name] = Account(role.account, account.backend, account.config_dir)
+    if config.fallback_account is not None:
+        other = user.accounts.get(config.fallback_account)
+        if other is None or other.backend != "claude_code":
+            problems.append(
+                f"fallback_account: {config.fallback_account!r} is not a claude_code account "
+                "of your user config"
+            )
     if problems:
         raise ConfigError("\n".join(["account problem(s):", *(f"  - {p}" for p in problems)]))
     return resolved

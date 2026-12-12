@@ -19,6 +19,7 @@ from orch.notify import Notice, Notifier
 from orch.questions import Answer, Decision, Question
 from orch.roles.base import AgentCaller
 from orch.state import Phase, RunState, RunStore, atomic_write_text
+from orch.usage_limits import UsageLimits
 from orch.user_config import UserConfig
 
 # Console output: one line per phase (spec §12). Tests pass a list's append.
@@ -66,6 +67,9 @@ class RunContext:
             clock=self.clock,
             ledger=self.ledger,
             account=account.name,
+            pauses=UsageLimits(),
+            retry_minutes=self.user.usage_limit.retry_interval_minutes,
+            on_recovered=lambda name: self.notify(f"{name} works again after its usage limit."),
         )
 
     def time_left(self, cap_minutes: int) -> float:

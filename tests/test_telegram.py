@@ -317,7 +317,7 @@ def test_status_and_cancel_from_the_phone(git_repo: Path) -> None:
         ("/push nope", "no run"),
         ("/push", "Which run?"),
         (f"/push {run_id}", "only a finished"),
-        ("/queue", "Unknown command"),
+        ("/nonsense", "Unknown command"),
     ]:
         reply = commands(text)
         assert reply is not None and expected in reply[0], text
@@ -336,7 +336,7 @@ def test_one_process_per_run(tmp_path: Path) -> None:
 
 
 @needs_git
-def test_resume_cancel_and_bot_commands(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resume_and_cancel_commands(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = setup_repo(git_repo, config_text())
     ask = {"question": "Which?", "options": ["a", "b"], "recommendation": "a", "why": ""}
     backend = FakeBackend(returns_plan(plan_of(open_questions=[ask])))
@@ -358,6 +358,4 @@ def test_resume_cancel_and_bot_commands(git_repo: Path, monkeypatch: pytest.Monk
     assert "cancelled" in done.output
     assert runner.invoke(app, ["resume", "nope", "--repo", str(repo)]).exit_code == 1
 
-    no_telegram = runner.invoke(app, ["bot", "--repo", str(repo)])
-    assert no_telegram.exit_code == 1 and "telegram" in no_telegram.output
     assert Commands(UserConfig(), lambda _: None)("c:") is not None  # reported, not raised

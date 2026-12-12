@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-import time
+import signal
+import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, NoReturn
 
@@ -15,6 +17,8 @@ from orch.checks import Status, find_repo_root, has_failures, run_checks
 from orch.config import ConfigError, OrchestratorConfig, load_config
 from orch.gate import Gate, make_gate, telegram_root
 from orch.git_ops import Git, GitError
+from orch.jobs import JobStore, describe, new_job, queued_line
+from orch.logging_utils import redact
 from orch.loop import (
     RunOutcome,
     cancel_run,
@@ -25,11 +29,18 @@ from orch.loop import (
     run_task,
 )
 from orch.notify import Notifier, make_notifier
-from orch.notify.telegram import Inbox, TelegramError
+from orch.notify.telegram import Inbox
 from orch.planfile import FINISHED, parse_plan
 from orch.registry import find_run, known_repos
 from orch.roles.reviewer import Review
+from orch.serve import (
+    Service,
+    acquire_service_lock,
+    service_echo,
+    service_line,
+)
 from orch.state import RunStore, StateError
+from orch.usage_limits import UsageLimits
 from orch.user_config import UserConfig, load_user_config
 
 app = typer.Typer(
@@ -42,6 +53,8 @@ config_app = typer.Typer(help="Inspect and validate the config files.", no_args_
 app.add_typer(config_app, name="config")
 plan_app = typer.Typer(help="Draft and check plan files.", no_args_is_help=True)
 app.add_typer(plan_app, name="plan")
+queue_app = typer.Typer(help="Tasks waiting for `orch serve`.", no_args_is_help=True)
+app.add_typer(queue_app, name="queue")
 
 RepoOption = Annotated[
     Path,
@@ -54,9 +67,6 @@ RepoOption = Annotated[
         dir_okay=True,
     ),
 ]
-
-# How long one Telegram long poll of `orch bot` lasts.
-BOT_POLL_S = 25
 
 # The run is waiting for you (a decision or a usage limit), as opposed to having failed.
 EXIT_STOPPED = 3
@@ -393,7 +403,9 @@ def show_status(
     """Show runs, their state and usage so far."""
     if run_id is None:
         try:
-            lines = status.overview(known_repos(load_user_config(), find_repo_root(repo)))
+            runs = status.overview(known_repos(load_user_config(), find_repo_root(repo)))
+            lines = [service_line(), *runs, queued_line(JobStore().read())]
+            lines = [line for line in lines if line]
         except (ConfigError, StateError) as exc:
             _fail(exc)
     else:
@@ -441,35 +453,174 @@ def cancel(
         _fail(exc)
 
 
+def _queue_fail(exc: Exception) -> NoReturn:
+    _fail(f"orch: {exc}")
+
+
+@queue_app.command("add")
+def queue_add(
+    task: Annotated[
+        str, typer.Argument(help="What you want done. With --plan: optional notes.")
+    ] = "",
+    plan_file: Annotated[str | None, typer.Option("--plan", help="A plan file.")] = None,
+    phase: Annotated[str | None, typer.Option("--phase", help="The phase, e.g. P2.")] = None,
+    doc: DocOption = None,
+    no_auto_resume: Annotated[
+        bool, typer.Option("--no-auto-resume", help="Stay paused after a usage limit.")
+    ] = False,
+    repo: RepoOption = Path("."),
+) -> None:
+    """Queue a task or a plan phase for `orch serve`."""
+    root = find_repo_root(repo)
+    try:
+        job = new_job(
+            root,
+            task,
+            user=load_user_config(),
+            now=datetime.now(),
+            plan_file=_in_repo(root, plan_file) if plan_file else None,
+            phase=phase,
+            docs=[_in_repo(root, d) for d in doc or []],
+            auto_resume=not no_auto_resume,
+        )
+        job, position = JobStore().add(job)
+    except (ConfigError, StateError) as exc:
+        _queue_fail(exc)
+    typer.echo(f"orch: queued {job.id} (number {position}): {job.label()}")
+    typer.echo(f"orch: {service_line()}")
+
+
+@queue_app.command("list")
+def queue_list() -> None:
+    """Show what runs, what waits and why."""
+    try:
+        paused = UsageLimits().paused(datetime.now())
+        lines = describe(JobStore().read(), load_user_config(), paused)
+    except (ConfigError, StateError) as exc:
+        _queue_fail(exc)
+    for line in [service_line(), *lines]:
+        typer.echo(line)
+
+
+@queue_app.command("remove")
+def queue_remove(item: Annotated[str, typer.Argument(help="Queue item, e.g. q3.")]) -> None:
+    """Remove a queued item."""
+    try:
+        typer.echo(f"orch: removed {JobStore().remove(item).id}")
+    except StateError as exc:
+        _queue_fail(exc)
+
+
+@queue_app.command("move")
+def queue_move(
+    item: Annotated[str, typer.Argument(help="Queue item.")],
+    position: Annotated[int, typer.Argument(help="Its new place; 1 is next.")],
+) -> None:
+    """Reorder the queue."""
+    try:
+        typer.echo(f"orch: {item} is now number {JobStore().move(item, position)}")
+    except StateError as exc:
+        _queue_fail(exc)
+
+
+@queue_app.command("auto-resume")
+def queue_auto_resume(
+    item: Annotated[str, typer.Argument(help="Queue item, or a started run.")],
+    setting: Annotated[str, typer.Argument(help="on or off.")],
+) -> None:
+    """Whether it resumes by itself after a usage limit."""
+    if setting not in ("on", "off"):
+        _fail("orch: say on or off")
+    try:
+        job = JobStore().set_auto_resume(item, setting == "on")
+    except StateError as exc:
+        _queue_fail(exc)
+    typer.echo(f"orch: {job.id}: auto-resume {setting}")
+
+
+def _stop_on_signal(*_: object) -> None:
+    raise KeyboardInterrupt
+
+
 @app.command()
-def bot(repo: RepoOption = Path(".")) -> None:
-    """Answer Telegram commands until you press Ctrl+C."""
+def serve() -> None:
+    """Run the queue and answer Telegram, until stopped. One per user."""
     try:
         user = load_user_config()
     except ConfigError as exc:
         _fail(exc)
-    notifier = make_notifier(user, typer.echo)
-    if notifier.telegram is None:
-        _fail("orch: add `telegram:` to your user config and set its token variable first")
-    inbox = Inbox(
-        telegram_root(),
-        notifier.telegram,
-        notifier.chat_id,
-        typer.echo,
-        secrets=notifier.secrets(),
-    )
-    commands = Commands(user, typer.echo, find_repo_root(repo))
-    typer.echo("orch: listening on Telegram (/help there; Ctrl+C here to stop)")
+    lock = acquire_service_lock()
+    if lock is None:
+        _fail("orch: serve is already running")
+    echo = service_echo()
+    notifier = make_notifier(user, echo)
+    inbox = None
+    if notifier.telegram is not None:
+        inbox = Inbox(
+            telegram_root(),
+            notifier.telegram,
+            notifier.chat_id,
+            echo,
+            secrets=notifier.secrets(),
+        )
+    for name in ("SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _stop_on_signal)
+    service = Service(user, echo, notifier=notifier, inbox=inbox)
+    echo(f"orch: serving{'' if inbox else ' without Telegram'} (Ctrl+C to stop)")
     try:
-        while True:
-            try:
-                if not inbox.pump(BOT_POLL_S, commands):
-                    time.sleep(1)  # a waiting run is polling; it answers commands too
-            except TelegramError as exc:
-                typer.echo(f"orch: {exc}", err=True)
-                time.sleep(10)
+        service.run(Commands(user, echo), threading.Event())
     except KeyboardInterrupt:
-        typer.echo("\norch: stopped listening")
+        echo("orch: stopped")
+    finally:
+        lock.release()
+
+
+@app.command(hidden=True)
+def worker(job_id: Annotated[str, typer.Argument()]) -> None:
+    """One queued run, started by `orch serve`."""
+    try:
+        jobs = JobStore()
+        job = jobs.read().find(job_id)
+        if job is None:
+            _fail(f"orch: no queue item {job_id}")
+        root = Path(job.repo)
+        config = load_config(root)
+        user = load_user_config()
+
+        def echo(line: str) -> None:
+            typer.echo(redact(line))
+
+        notifier = make_notifier(user, echo)
+        gate = make_gate(echo, notifier, Commands(user, echo, root))
+        if job.run_id is None:
+            outcome = run_task(
+                root,
+                job.task,
+                plan_file=job.plan_file,
+                phase=job.phase,
+                docs=job.docs,
+                echo=echo,
+                config=config,
+                user_config=user,
+                asker=gate,
+                notifier=notifier,
+                on_start=lambda run_id: jobs.attach_run(job_id, run_id),
+            )
+        else:
+            outcome = resume_run(
+                root,
+                job.run_id,
+                echo=echo,
+                user_config=user,
+                asker=gate,
+                notifier=notifier,
+                account_overrides=job.use_fallback,
+                automatic=True,
+            )
+    except (ConfigError, GitError, StateError) as exc:
+        _fail(" ".join(str(exc).split()))
+    _report(root, config, outcome)
 
 
 @config_app.command("check")

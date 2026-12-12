@@ -211,6 +211,8 @@ class OrchestratorConfig(StrictModel):
     base_branch: NonEmptyStr = "main"
     instructions_file: NonEmptyStr = "AGENTS.md"
     roles: RolesConfig = Field(default_factory=RolesConfig)
+    # A Claude account you may be asked to continue on when a role's account hits its limit.
+    fallback_account: NonEmptyStr | None = None
     tests: TestsConfig
     plans: PlansConfig = Field(default_factory=PlansConfig)
     # Names only. Read from the repo's .env and given to test commands, never to agents.

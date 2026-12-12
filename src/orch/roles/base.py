@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
 from orch.backends.base import AgentBackend, AgentRequest, AgentResult
 from orch.budget import check_can_call
 from orch.config import LimitsConfig
 from orch.ledger import UsageLedger
 from orch.state import RunState, RunStore
+from orch.usage_limits import UsageLimits
 
 
 class UsageLimitError(Exception):
     """The subscription's usage window is used up: pause the run, resume later."""
+
+    def __init__(self, message: str, *, announce: bool = False) -> None:
+        super().__init__(message)
+        # True for the run that found the limit, so you hear of it once, not once per run.
+        self.announce = announce
 
 
 def outcome_of(result: AgentResult) -> str:
@@ -39,11 +45,18 @@ class AgentCaller:
     clock: Callable[[], datetime]
     ledger: UsageLedger
     account: str
+    pauses: UsageLimits = field(default_factory=UsageLimits)
+    retry_minutes: int = 30
+    # Told when the account works again after a limit.
+    on_recovered: Callable[[str], None] = lambda _: None
 
     def call(self, role: str, backend: AgentBackend, request: AgentRequest) -> AgentResult:
         self.store.check_cancelled(self.state.run_id)
         check_can_call(self.state, self.limits)  # raises BudgetExceededError
         started = self.clock()
+        until = self.pauses.paused(started).get(self.account)
+        if until is not None:  # another call found the limit: don't spend one to find it again
+            raise UsageLimitError(f"{self.account} is paused until {until:%H:%M}")
         result = backend.run(request)
         ended = self.clock()
         self.store.record_call(self.state, role, result, ended, account=self.account)
@@ -65,5 +78,8 @@ class AgentCaller:
             },
         )
         if result.usage_limited:
-            raise UsageLimitError(result.error or "usage limit reached")
+            news = self.pauses.record(self.account, ended + timedelta(minutes=self.retry_minutes))
+            raise UsageLimitError(result.error or "usage limit reached", announce=news)
+        if result.ok and self.pauses.clear(self.account):
+            self.on_recovered(self.account)
         return result

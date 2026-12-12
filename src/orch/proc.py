@@ -71,6 +71,17 @@ def _popen_kwargs() -> dict[str, object]:
     return {"start_new_session": True}
 
 
+def detached_popen_kwargs() -> dict[str, object]:
+    """For a child that outlives one call: its own process group, so Ctrl+C here misses it."""
+    return _popen_kwargs()
+
+
+def kill_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Stop a child and everything it started, and wait for it."""
+    _kill_tree(proc)
+    proc.wait()
+
+
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
     if sys.platform == "win32":
         _kill_tree_psutil(proc.pid)

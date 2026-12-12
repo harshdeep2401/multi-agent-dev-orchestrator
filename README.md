@@ -16,9 +16,9 @@ How it all fits together: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 Design decisions beyond the spec: [`DECISIONS.md`](DECISIONS.md).
 Where the next milestone starts: [`HANDOFF.md`](HANDOFF.md).
 
-> Status: **milestones 1–7 done.** `orch run` plans, codes, tests, reviews and commits on an
-> `orch/…` branch, and `orch config check` and `--plan-only` work. Push and the PR arrive in
-> milestone 9, so check the branch and push it yourself.
+> Status: **milestones 1–10 done.** `orch run` plans, codes, tests, reviews, commits and, after
+> your yes, pushes and opens a PR. `orch serve` works through a queue and takes orders from
+> Telegram. Milestone 11 (polish) is next.
 
 ## Setup (Windows 10/11 native; Linux also works)
 
@@ -86,9 +86,76 @@ throwaway credentials. Then:
 orch config check                # validate config, logins, CLIs and commands
 orch run "add a dark-mode toggle"
 orch run --plan-only "…"         # planner only, no code changes
-orch resume <run-id>             # not built yet
-orch status [run-id]             # not built yet
+orch run --plan docs/plans/x.md --phase P2
+orch status [run-id]             # runs of every repo, or one in detail
+orch resume <run-id>             # continue a run that stopped
+orch push <run-id>               # push and open the PR of a finished run
+orch cancel <run-id>
 ```
+
+## The service and the queue
+
+`orch serve` starts queued runs, resumes them after a usage limit, and answers Telegram. Only
+one runs per user.
+
+```bash
+orch queue add "add a dark-mode toggle"          # or: --plan docs/plans/x.md --phase P2
+orch queue list                                  # what runs, what waits and why
+orch queue move q3 1
+orch queue remove q3
+orch queue auto-resume q3 off                    # stay paused after a usage limit
+orch serve                                       # Ctrl+C stops it; runs continue next start
+```
+
+- One run per repo, one per Claude account, two in total (`concurrency` in your user config).
+  A run waiting for you or for a usage limit keeps its place until you answer or cancel it.
+- A usage limit pauses every run on that account. It is tried again after
+  `usage_limit.retry_interval_minutes` (30).
+- With `fallback_account: <name>` in a repo's `orchestrator.yaml`, you are asked on Telegram
+  whether a paused run should continue on that account. It never switches by itself. Check your
+  provider's terms before turning this on.
+- Its log is `%LOCALAPPDATA%\orch\serve\serve.log`; each queued run has its own in `logs\`
+  beside it. Restart `serve` after changing your user config.
+
+### Telegram
+
+Create a bot with @BotFather, put its token in a user environment variable, and name your own
+numeric user id:
+
+```yaml
+telegram: { token_env: ORCH_TELEGRAM_TOKEN, allowed_user_id: 123456789 }
+repos:                        # the names you use from the phone
+  my-app: { path: "D:/code/my-app" }
+```
+
+Then `/task my-app <text>`, `/phase my-app <plan-file> <n>`, `/queue`, `/remove`, `/move`,
+`/autoresume`, `/status`, `/cancel`, `/push`, `/help`.
+
+### Start at boot (Windows)
+
+A scheduled task runs `serve` as you, so it has your CLI logins, whether or not you are signed
+in. Windows needs your account password to store such a task (a PIN won't do). Run in an
+elevated PowerShell:
+
+```powershell
+$orch = (Get-Command orch).Source
+$action = New-ScheduledTaskAction -Execute $orch -Argument 'serve'
+# At boot, and every 5 minutes after: a second copy is ignored, a stopped one starts again.
+$triggers = @(
+  New-ScheduledTaskTrigger -AtStartup
+  New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+)
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
+  -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+  -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$login = Get-Credential "$env:USERDOMAIN\$env:USERNAME"
+Register-ScheduledTask -TaskName 'orch serve' -Action $action -Trigger $triggers `
+  -Settings $settings -User $login.UserName -Password $login.GetNetworkCredential().Password
+```
+
+Set `ORCH_TELEGRAM_TOKEN` as a **user** environment variable, not just in one terminal.
+`Start-ScheduledTask 'orch serve'` starts it now; `Unregister-ScheduledTask 'orch serve'`
+removes it. To stop it for good, disable the task first, or it starts again within 5 minutes.
 
 ## Development
 

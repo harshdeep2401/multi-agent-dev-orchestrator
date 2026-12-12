@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -21,6 +22,8 @@ from orch.git_ops import slugify
 from orch.questions import Decision, Question
 
 RUNS_DIR = Path(".orch") / "runs"
+# Waits between tries to replace a file that is being read: about 1.5 s in all.
+REPLACE_BACKOFF_S = (0.01, 0.05, 0.1, 0.3, 1.0)
 NOTIONAL_NOTE = "Notional cost reported by the CLIs; subscriptions are not billed per call."
 
 Phase = Literal[
@@ -135,6 +138,8 @@ class RunState(BaseModel):
     # The question waiting for you, if any.
     pending: Question | None = None
     decisions: list[Decision] = Field(default_factory=list)
+    # Accounts you agreed to replace after a usage limit: limited account -> the one used.
+    account_overrides: dict[str, str] = Field(default_factory=dict)
     # Protected paths you allowed this run to change.
     allowed_paths: list[str] = Field(default_factory=list)
     # ---- limits you raised, and time that doesn't count against max_runtime_minutes
@@ -154,10 +159,21 @@ def atomic_write_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _replace(source: str, target: Path) -> None:
+    """``os.replace``, waiting out a reader: on Windows an open file can't be replaced."""
+    for wait in REPLACE_BACKOFF_S:
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            time.sleep(wait)
+    os.replace(source, target)
 
 
 def atomic_write_json(path: Path, data: Any) -> None:

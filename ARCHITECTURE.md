@@ -9,11 +9,12 @@ Everything runs **on your machine, on your subscriptions**: Claude Code (Claude 
 Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call billing.
 
 > **Status legend:** ✅ built · 🚧 next milestones · 💡 planned after v1.
-> Built so far: milestones 1–9 (config, `orch config check`, git worktrees, command runner,
+> Built so far: milestones 1–10 (config, `orch config check`, git worktrees, command runner,
 > Claude/Codex backends, planner, run state, Windows native support, named accounts, user
 > config, usage ledger, coder, fix loop, confinement, test tiers, GPU lock, reviewer, review
 > loop, commits, plan phases, write-back, plan drafting, decision gate, Telegram and ntfy,
-> resume, cancel, push gate, PR).
+> resume, cancel, push gate, PR, `orch serve`, queue, concurrency slots, usage-limit pause and
+> auto-resume, account fallback).
 >
 > **Spec v2 (`ORCHESTRATOR_SPEC_V2.md`) is the source of truth.** Parts marked 🚧 below are
 > not built yet.
@@ -63,7 +64,7 @@ Three ideas carry the whole design:
 
 | Module | Job | Status |
 |---|---|---|
-| `cli.py` | `orch` commands (Typer). Thin: parses args, calls the modules below. | ✅ `run`, `resume`, `status`, `push`, `cancel`, `bot`, `plan new`, `plan check`, `config check`; `init` is a stub |
+| `cli.py` | `orch` commands (Typer). Thin: parses args, calls the modules below. | ✅ `run`, `resume`, `status`, `push`, `cancel`, `serve`, `queue`, `plan new`, `plan check`, `config check`; `init` is a stub |
 | `user_config.py` | User-level `config.yaml`: accounts, repos, worktrees root, notification channels; its locations. | ✅ |
 | `accounts.py` | Role → account; the environment each agent process gets. | ✅ |
 | `ledger.py` | Usage ledger, one locked JSONL file per account, shared by all runs. | ✅ |
@@ -92,7 +93,10 @@ Three ideas carry the whole design:
 | `stages.py` | The plan gate and the review loop. | ✅ |
 | `publish.py`, `prbody.py` | Push gate, push, PR title and body, `gh`. | ✅ |
 | `registry.py`, `status.py` | Find a run by its id in any repo; what `status` shows. | ✅ |
-| `bot.py` | Telegram commands `/status`, `/cancel`, `/push`, `/help`. | ✅ · queue M10 |
+| `bot.py` | Telegram commands, including the queue ones. | ✅ |
+| `jobs.py` | The queue (`queue.json`), slot rules, what `queue list` shows. | ✅ |
+| `serve.py` | The service: starts and resumes runs as child processes, log, single instance. | ✅ |
+| `usage_limits.py` | Accounts at their limit, shared by all processes. | ✅ |
 | `work.py` | The coder's work: each step, full-tier fixes, review fixes; runs the tiers, guards, commits. | ✅ |
 | `context.py` | What a run's phases share: state, limits, account environments. | ✅ |
 | `gpu.py` | Machine-wide lock for `gpu: true` tiers. | ✅ |
@@ -249,9 +253,6 @@ Rules for every agent process:
 - **Fix retries continue the step's session**, so the coder remembers what it tried.
 - 💡 When a session's reported tokens pass a threshold, orch asks it for a short handoff note
   and continues in a new session with that note.
-- 💡 **Queue:** `orch queue add "<task>"` … `orch queue start` runs features one after another,
-  each as its own run (own branch, chats, PR). A run waiting on a decision doesn't block
-  the next one.
 - 💡 **Parallel steps:** steps without `depends_on` links could run at the same time in
   separate worktrees. Off by default: it burns subscription usage several times faster.
 
@@ -338,11 +339,38 @@ files each answer under its question's id.
 
 **Commands** `/status [run]`, `/cancel <run>`, `/push <run>`, `/help` are answered by a run that
 is waiting at a question, or by `orch bot`. Commands older than 15 minutes are not carried out.
-`orch serve` replaces `orch bot` in milestone 10.
+`orch serve` is the process that always listens.
 
 **Alerts** (needs you, paused, failed, branch ready, PR ready) go to Telegram and ntfy.
 Channels are set up in the user config; their secrets are read from environment variables whose
 *names* are in that file. Values never appear in config or logs.
+
+### The service and the queue ✅
+
+```
+ orch queue add / /task ──► queue.json ──► orch serve ──► orch worker q3   (one process per run)
+                               ▲                │              │
+                  limits.json ─┘                └── run.lock ──┘  is anyone working on it?
+```
+
+- **Queue:** first in, first out unless you move items. An item that can't start yet is passed
+  over, and `queue list` says why: usage limit, repo busy, account busy, or the total cap.
+- **Slots:** per repo, per Claude account and in total. Codex accounts take no slot. A started
+  run keeps its slot while it waits for you or for a usage limit, until it ends or you cancel
+  it. A run you started by hand counts while a process is working on it.
+- **Each run is a child process**, so a crash or cancel touches only that run. `run.lock` says
+  whether it is alive, also across a restart of the service.
+- **On start** the service asks waiting questions again and resumes interrupted runs. A job that
+  fails three times without progress is given up and you are told. A job that can't start (dirty
+  checkout, phase not ready) is removed with the reason.
+- **Stopping** kills the runs' process trees. State is saved before every action, so they
+  continue at the next start.
+- **Usage limits:** the run that hits one notes the account in `limits.json` and sends one
+  message. Every other run on that account pauses at its next call without spending one. The
+  service resumes them after `usage_limit.retry_interval_minutes`; a second message says the
+  account works again. `orch resume` tries at once. Auto-resume can be off per item.
+- **Fallback account:** only if the repo names `fallback_account` and you say yes on Telegram.
+  The run keeps the switch; its coder sessions start afresh, as they live in the old login.
 
 ## 8. Limits ✅
 
@@ -382,6 +410,9 @@ A limit asks you (stop, or allow as much again); with nobody to ask the run stop
 %APPDATA%\orch\config.yaml        your accounts and machine settings (never in a repo)
 %LOCALAPPDATA%\orch\usage\        usage ledger, one file per account
 %LOCALAPPDATA%\orch\telegram\     shared Telegram inbox
+%LOCALAPPDATA%\orch\queue.json    queued and started items
+%LOCALAPPDATA%\orch\limits.json   accounts at their usage limit
+%LOCALAPPDATA%\orch\serve\        the service's log, and one per queued run
 %LOCALAPPDATA%\orch\repos.json    repos that have had runs
 ```
 
@@ -424,8 +455,8 @@ worktrees_root: "D:/orch-worktrees"
 ```
 
 It also takes `repos`, `concurrency`, `telegram`, `ntfy`, `usage_limit` and `retention`
-(spec §4.1): `telegram` and `ntfy` are used; `repos` helps find runs; the rest is
-validated now and used in milestone 10.
+(spec §4.1): all are used except `retention`, which is only validated so far (finished runs
+are not yet cleaned up).
 
 ## 11. Security guardrails (summary)
 
@@ -463,8 +494,8 @@ validated now and used in milestone 10.
 | 7 | Full tier and reviewer loop: `full` tier, GPU lock, review against the instructions file, review loop, `manual` list | ✅ |
 | 8 | Plan phases and write-back: plan-file format, `--plan --phase`, `orch plan check`, `orch plan new`, documents, write-back commit | ✅ |
 | 9 | Decision gate, Telegram, PR: gate, notifier channels, bot commands (except queue), resume, limits, push gate, PR body | ✅ |
-| 10 | Service, queue, concurrency: `orch serve`, boot start, editable queue, slots per Claude account, usage-limit pause/resume, account-fallback prompt | 🚧 next |
-| 11 | Polish: README (Windows setup, Telegram bot, account logins), `orch init` templates, examples | 🚧 |
+| 10 | Service, queue, concurrency: `orch serve`, boot start, editable queue, slots per Claude account, usage-limit pause/resume, account-fallback prompt | ✅ (boot task documented, not yet registered) |
+| 11 | Polish: README (Windows setup, Telegram bot, account logins), `orch init` templates, examples | 🚧 next |
 
 **Later (not in v2)** 💡: codebase graph for the planner (off by default), `wsl` test runner,
 context handoff at a token threshold, live view of coder/reviewer logs, more notification

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -120,3 +121,18 @@ def test_budget_notional_cost(tmp_path: Path) -> None:
     check_can_call(state, LimitsConfig())
     with pytest.raises(BudgetExceededError, match="notional"):
         check_can_call(state, LimitsConfig(max_notional_cost_usd=5))
+
+
+def test_a_write_waits_out_a_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows refuses to replace an open file; the service reads state while runs write it."""
+    real, refusals = os.replace, [PermissionError("in use"), PermissionError("in use")]
+
+    def busy(source: str, target: Path) -> None:
+        if refusals:
+            raise refusals.pop()
+        real(source, target)
+
+    monkeypatch.setattr(os, "replace", busy)
+    atomic_write_text(tmp_path / "state.json", "new")
+    assert (tmp_path / "state.json").read_text() == "new"
+    assert not refusals
