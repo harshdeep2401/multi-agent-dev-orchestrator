@@ -1,5 +1,7 @@
 # Multi-Agent Dev Orchestrator — Build Spec
 
+> **Superseded by `ORCHESTRATOR_SPEC_V2.md` (2026-12-12).** Kept for history only; do not build from this file.
+
 > Give this file to Claude Code as the single source of truth. Build it in a **new, standalone repo** (not inside any product repo). Follow the milestones in order and stop for my approval at the end of each milestone.
 
 ## 1. Goal

@@ -22,7 +22,8 @@ Where the two differ, this file wins.
 
 ## How to run a piece of work
 
-- Follow the milestones in `ORCHESTRATOR_SPEC.md` §12 (as amended by `DECISIONS.md`). One
+- Follow the milestones in `ORCHESTRATOR_SPEC_V2.md` §15. Where it conflicts with
+  `DECISIONS.md`, don't pick silently: list the conflict and ask me. One
   milestone at a time, then **stop** with a short report: what changed, what was verified
   (numbers) and what was not, files to commit, decisions needed from me.
 - Update `ARCHITECTURE.md` (status markers, component table) and `DECISIONS.md` in the same change.
@@ -44,7 +45,8 @@ model call is faked), `scripts/check.py`.
 
 1. `ARCHITECTURE.md`: how it works and what is built.
 2. `DECISIONS.md`: decisions beyond / changing the spec (subscriptions instead of APIs!).
-3. `ORCHESTRATOR_SPEC.md`: the original spec.
+3. `ORCHESTRATOR_SPEC_V2.md`: **the current spec** (single source of truth; replaces v1).
+4. `ORCHESTRATOR_SPEC.md`: the original v1 spec, kept for history only.
 
 ## Project hard rules
 
@@ -56,6 +58,9 @@ model call is faked), `scripts/check.py`.
 - Tests never call real models. Real-CLI checks are manual and stated as such in reports.
 
 ## Environment quirks
+
+> Spec v2 moves `orch` to **Windows 11 native** in milestone 4. The WSL notes below describe the
+> current dev setup until that move is done; update this section as part of milestone 4.
 
 - Dev runs in **WSL2 Ubuntu-24.04**; the repo lives at `~/code/multi-agent-dev-orchestrator`
   (Linux filesystem; `/mnt/d` is slow). There is no other distro; plain `wsl` opens it.
@@ -71,19 +76,24 @@ model call is faked), `scripts/check.py`.
 
 - Subscriptions, not APIs. Defaults: planner `claude-opus-5-5`, coder `claude-sonnet-5-5`,
   reviewer Codex `gpt-6-luna` (effort medium). Models are configurable per role.
-- Worktrees in a sibling directory. Notifications: ntfy first; Telegram/Discord webhooks wanted
-  (milestone 6). Watching agents live: tmux panes. Fresh chat per role call; feature queue later.
+- Spec v2 (2026-12-12): Windows 11 native first; named accounts per role (user config);
+  test tiers `fast`/`full`/`manual`; one plan phase per run with write-back to the plan file;
+  Telegram bot as the main interface (ntfy one-way); `push: ask` by default; `orch serve`
+  with a queue and one run per Claude account. Fresh chat per role call. Never merge.
 
-## State (as of 2026-11-30)
+## State (as of 2026-12-12)
 
 - Done: milestones 1–3. M3 = read-only `claude_code`/`codex` backends, repo summary, planner
   (validated JSON plan, one retry), run state in `.orch/runs/<id>/`, `orch run --plan-only`.
   289 tests green; real plan-only runs with Opus and gpt-6-luna succeeded on
-  `~/code/orch-demo-todo` (a demo repo kept for testing milestone 4).
-- Next: milestone 4: coder (edit mode for both backends: verify flags first), step loop with
-  test-fix retries (continue the step's session), protected-path check on changed files,
-  commits on the orch/ branch in the run's worktree.
-- Milestones 1–2 are committed; milestone 3 is not yet.
+  `~/code/orch-demo-todo` (demo repo for testing).
+- Milestones 1–3 are committed. The `DECISIONS.md` entries v2 changes are settled (#40–49).
+- **Claude Code only for now** (#49): new work targets `claude_code`; the Codex backend stays as
+  built but is not ported or extended until I bring it back into scope.
+- Next: **milestone 4 (v2): Windows port**: develop on Windows, spec v2 §3.1 (executable
+  resolution, process-tree kill, Git Bash check, worktree git settings, long-path/Defender
+  warnings, locked-file retries, WSL checks removed or Linux-only), suite green on Windows and
+  Linux. The coder/fix loop moved to milestone 6.
 
 ## Definition of done for a milestone
 

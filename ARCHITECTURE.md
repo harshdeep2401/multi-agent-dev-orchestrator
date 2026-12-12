@@ -11,7 +11,11 @@ Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call bi
 > **Status legend:** ✅ built · 🚧 next milestones · 💡 planned after v1.
 > Built so far: milestones 1–3 (config, `orch config check`, git worktrees, command runner,
 > Claude/Codex backends, planner, run state, `orch run --plan-only`).
-
+>
+> **Spec v2 (`ORCHESTRATOR_SPEC_V2.md`) is now the source of truth.** Sections 1–11 below still
+> describe the v1 design as built; each is rewritten when the v2 milestone that changes it lands
+> (Windows native, named accounts, test tiers, plan phases, Telegram, `orch serve`). The
+> milestone plan in §12 is already the v2 one.
 
 ---
 
@@ -313,15 +317,22 @@ notifications:
 | Repo content can't break out of its data delimiters | `repo_context.py` ✅ |
 | Never merge | there is no merge code path |
 
-## 12. Milestones
+## 12. Milestones (spec v2 §15)
 
 | # | Milestone | Status |
 |---|---|---|
 | 1 | Skeleton: packaging, CLI, config, `orch config check` | ✅ |
 | 2 | Git worktrees + command runner with output trimming | ✅ |
-| 3 | Backends + planner, structured plan, `orch run --plan-only` | ✅ |
-| 4 | Coder + fix loop, commits | 🚧 next |
-| 5 | Reviewer + review loop | 🚧 |
-| 6 | Decision gate, resume, limits, notifications, PR creation | 🚧 |
-| 7 | Polish: README, `orch init` templates (from claude-kit) | 🚧 |
-| 8 | Queue, context handoff, tmux live view | 💡 |
+| 3 | Backends + planner, structured plan, `orch run --plan-only` | ✅ (not yet committed) |
+| 4 | Windows port: develop on Windows; executable resolution, process-tree kill, Git Bash check, worktree git settings, long-path/Defender warnings, locked-file retries; WSL checks removed or Linux-only; suite green on Windows and Linux | 🚧 next |
+| 5 | Accounts and user config: user-level `config.yaml`, role `account`, `CLAUDE_CONFIG_DIR`/`CODEX_HOME` pass-through, per-account usage ledger, login checks | 🚧 |
+| 6 | Coder, fix loop, confinement, tiers: edit mode, worktree confinement on Windows, `fast` tier, secrets for tests, ports, protected-path check on changed files, commits | 🚧 |
+| 7 | Full tier and reviewer loop: `full` tier, GPU lock, review against the instructions file, review loop, `manual` list | 🚧 |
+| 8 | Plan phases and write-back: plan-file format (proposed, then agreed), `--plan --phase`, `orch plan check`, write-back commit | 🚧 |
+| 9 | Decision gate, Telegram, PR: gate, notifier channels, bot commands (except queue), resume, limits, push gate, PR body | 🚧 |
+| 10 | Service, queue, concurrency: `orch serve`, boot start, editable queue, slots per Claude account, usage-limit pause/resume, account-fallback prompt | 🚧 |
+| 11 | Polish: README (Windows setup, Telegram bot, account logins), `orch init` templates, examples | 🚧 |
+
+**Later (not in v2)** 💡: codebase graph for the planner (off by default), `wsl` test runner,
+context handoff at a token threshold, live view of coder/reviewer logs, more notification
+channels (Discord, webhook). Step-level parallelism is not planned.

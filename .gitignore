@@ -16,3 +16,6 @@ htmlcov/
 .env.*
 !.env.example
 .orch/
+
+# Windows download markers (alternate data streams copied into WSL)
+*:Zone.Identifier

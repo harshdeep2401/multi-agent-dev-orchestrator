@@ -58,3 +58,20 @@ Verified on this machine against Claude Code 2.1.332 and codex-cli 0.172.0 befor
 37. **Run files:** the run ID is `<YYYYmmdd-HHMMSS>-<slug>`. `state.json` is written atomically (temp file + rename) with a phase history. `calls.jsonl` has one line per agent call (backend, model, tokens, session ID, duration, error). `cost.json` holds totals, labelled notional. `plan.json` is the validated plan and `plan.md` the readable version. `logs/` holds each call's prompt, stdout and stderr.
 38. **The budget is checked before every agent call** (`max_agent_calls` and the optional notional cost cap), in `roles/base.AgentCaller`. Every role goes through it, so no role can skip the limits.
 39. **Protected-path check on the plan:** each planned file is also tested as a directory (`src/auth` matches `**/auth/**`), because planners often name folders. Hits are shown in the console and in `plan.md`. Asking for your decision comes in milestone 6.
+
+## Spec v2 (2026-12-12)
+
+`ORCHESTRATOR_SPEC_V2.md` replaces `ORCHESTRATOR_SPEC.md`. These entries record how v2 changes
+earlier decisions; each was confirmed by the user. Entries above stay as history; where they
+disagree, the entries below win.
+
+40. **Windows 11 native first** (replaces #17). `orch`, the agent CLIs, repos and worktrees live on Windows; the code stays cross-platform and the suite must pass on Windows and Linux. The check that a CLI resolves to a Windows binary inside WSL (#26) becomes Linux-only: it runs only when `orch` itself runs under WSL.
+41. **Test tiers replace the command list** (replaces #5 and the global `command_timeout_minutes` of #15). `tests.fast`, `tests.full` (each `commands` + `timeout_minutes`) and `tests.manual` (text items, never run). The old `commands:` key is rejected with an error that points to `tests:`.
+42. **Role config shape** (replaces #12). Key `roles:` (was `models:`); each role is `{backend, model, effort?, account}` (`effort` was `reasoning_effort`). Model names are still passed to the CLI unchanged, so both short names (`opus`, `sonnet`) and full IDs work.
+43. **Limits** (replaces part of #15). Defaults `max_agent_calls: 200`, `max_runtime_minutes: 240`; the optional cost cap is renamed `max_notional_cost_usd`. `agent_timeout_minutes` (default 30) is kept, since v2 still needs a per-session timeout.
+44. **One worktree root in the user config** (replaces #19). `worktrees_root` in the user-level `config.yaml`; runs go to `<worktrees_root>/<repo>/<run-id>`. The per-repo `worktree_root` key is removed.
+45. **Notifications** (replaces #8). Channels are `console`, `telegram` (two-way) and `ntfy` (one-way), configured in the user config by env-var name only. `desktop` is dropped; Discord and webhook come later behind the same notifier interface. The per-project `notifications:` key is removed.
+46. **Usage limits pause and resume on their own** (replaces #16). When an account hits its limit, every run on it moves to `paused_usage_limit` with one message; it resumes at the reported reset time, or after `usage_limit.retry_interval_minutes`, with one message. **Auto-resume is on by default and can be switched off per task** (when queuing it, or later for that run); such a run stays paused until resumed by hand.
+47. **Process-tree kill on Windows uses `psutil`** (replaces the `taskkill /T` part of #24). One small, widely used dependency with tested tree walking, simpler than calling Windows Job Object APIs directly. POSIX keeps process groups.
+48. **Claude Code settings per account** (extends #30). `--setting-sources user` will read the account's `CLAUDE_CONFIG_DIR`, not `~/.claude`. Confirm this against the real CLI in milestone 5, together with the `--settings` file that confines the agent.
+49. **Claude Code only, for now.** New work (Windows port, accounts, confinement, coder, tiers) targets the `claude_code` backend only. The existing Codex backend stays as built (read-only, Linux-verified) but is not ported, confined or extended until the user brings it back into scope. The v2 Codex checks (sandbox on Windows, `CODEX_HOME`) are deferred with it.
