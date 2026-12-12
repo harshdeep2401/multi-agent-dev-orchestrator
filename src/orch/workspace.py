@@ -16,7 +16,7 @@ from orch.config import ConfigError, OrchestratorConfig
 from orch.env import DOTENV_FILENAME, Env, child_environ
 from orch.git_ops import Git
 from orch.paths import normalize, protected_hits
-from orch.repo_context import is_secret_path
+from orch.repo_context import is_private_path, is_secret_path
 from orch.user_config import UserConfig
 
 
@@ -115,6 +115,8 @@ def delete_files(root: Path, requested: Iterable[str], config: OrchestratorConfi
             refused.append(f"{raw}: git's own files")
         elif is_secret_path(path):
             refused.append(f"{raw}: a secrets file")
+        elif is_private_path(target.relative_to(base).as_posix()):
+            refused.append(f"{raw}: in docs/private/")
         elif protected_hits(
             [target.relative_to(base).as_posix()], config.effective_protected_paths
         ):

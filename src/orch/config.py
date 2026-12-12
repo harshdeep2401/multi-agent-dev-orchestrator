@@ -196,12 +196,23 @@ def _ensure_repo_relative(value: str, what: str) -> str:
     return value
 
 
+class PlansConfig(StrictModel):
+    # Where `orch plan new` writes its drafts.
+    dir: NonEmptyStr = "docs/plans"
+
+    @field_validator("dir")
+    @classmethod
+    def _in_repo(cls, value: str) -> str:
+        return _ensure_repo_relative(value, "plans.dir")
+
+
 class OrchestratorConfig(StrictModel):
     project_name: NonEmptyStr
     base_branch: NonEmptyStr = "main"
     instructions_file: NonEmptyStr = "AGENTS.md"
     roles: RolesConfig = Field(default_factory=RolesConfig)
     tests: TestsConfig
+    plans: PlansConfig = Field(default_factory=PlansConfig)
     # Names only. Read from the repo's .env and given to test commands, never to agents.
     secrets_for_tests: list[NonEmptyStr] = Field(default_factory=list)
     # Each run gets its own free port for every name, set for test commands.

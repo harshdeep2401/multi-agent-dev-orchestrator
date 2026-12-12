@@ -1,44 +1,39 @@
-# <PROJECT>: <Plan name>
+# Plan: <topic>
 
-> **For the Claude session that picks this up.** Read §0 and §1 fully before touching code. Work the
-> workstreams **in order**, one at a time; after each, report to the user and **stop** so they can
-> review and commit. Written <YYYY-MM-DD>.
+**Goal:** <one or two sentences>.
+**Docs:** docs/product.md, docs/architecture.md
 
----
+## Progress
 
-## 0. Ground rules
+| ID | Phase | Status | PR | Notes |
+|----|-------|--------|----|-------|
+| P1 | <title> | not started | | |
 
-<Copy the project CLAUDE.md hard rules here, or point to them. Add plan-specific ones.>
+## Open questions
 
-## 1. Where things stand (read this, then verify)
+| # | Question | Recommendation | Needed by |
+|---|----------|----------------|-----------|
 
-<Stack, tooling in place, known problems. Each claim should be checkable: name the file or command.>
+## Decisions
 
-## 2. Progress
+| Date | Decision | Why |
+|------|----------|-----|
 
-| # | Workstream | Status | Date | Notes |
-|---|------------|--------|------|-------|
-| W1 | <name> | not started | | |
-| W2 | <name> | not started | | |
+## Handoff
 
-The table is the source of truth. Update it at the end of every workstream.
+<Where things stand, what was not verified, what is next. Replaced after each phase.>
 
-## 3. Workstreams
+## Phases
 
-### W1. <Name>
+### P1 — <title>
 
 **Goal:** <one sentence>.
-**Why:** <the problem it removes>.
-**Steps:**
-1. <…>
-**ASK USER:** <decisions that are the user's, each with a recommendation>.
-**Done when:** <checks green with numbers, tests added at the right level, docs updated>.
+**Scope:**
+- <what will exist afterwards>
+
 **Out of scope:** <what not to touch>.
+**Depends on:** nothing
+**Done when:**
+- <checkable: a command, a number, a behaviour>
 
-### W2. <Name>
-
-<…>
-
-## 4. Findings
-
-<Things learned while doing the work (dated). Move lasting ones into CLAUDE.md or engineering-standards.md.>
+**Manual checks:** <only a person can do these>.

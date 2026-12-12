@@ -48,7 +48,7 @@ default: decide them yourself. If nothing needs the user, `open_questions` is []
 
 # Project rules
 {rules}
-
+{documents}
 # Repository
 {repo}
 
@@ -67,7 +67,9 @@ class PlannerError(Exception):
     """The planner could not produce a valid plan."""
 
 
-def build_prompt(task: str, context: RepoContext, config: OrchestratorConfig) -> str:
+def build_prompt(
+    task: str, context: RepoContext, config: OrchestratorConfig, documents: str = ""
+) -> str:
     commands = "\n".join(f"  - `{cmd}`" for cmd in config.tests.fast.commands)
     protected = "\n".join(f"  - `{p}`" for p in config.effective_protected_paths)
     return PROMPT.format(
@@ -76,6 +78,7 @@ def build_prompt(task: str, context: RepoContext, config: OrchestratorConfig) ->
         max_steps=MAX_STEPS,
         protected=protected,
         rules=context.render_instructions(),
+        documents=f"\n{documents}\n" if documents else "",
         repo=context.render(),
     )
 
@@ -98,8 +101,8 @@ class Planner:
     log_dir: Path
     timeout_s: float
 
-    def plan(self, task: str, repo_context: RepoContext) -> Plan:
-        base_prompt = build_prompt(task, repo_context, self.config)
+    def plan(self, task: str, repo_context: RepoContext, documents: str = "") -> Plan:
+        base_prompt = build_prompt(task, repo_context, self.config, documents)
         prompt = base_prompt
         problem = "no attempt made"
         for attempt in range(1, MAX_ATTEMPTS + 1):

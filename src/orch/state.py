@@ -28,6 +28,7 @@ Phase = Literal[
     "coding",
     "testing",
     "reviewing",
+    "writing_back",
     "waiting_decision",
     "paused_usage_limit",
     "failed",
@@ -85,6 +86,10 @@ class RunState(BaseModel):
     error: str | None = None
     steps: list[StepState] = Field(default_factory=list)
     fixes: list[FixState] = Field(default_factory=list)
+    # A run of one plan phase: the plan file, the phase, and the commit updating the plan.
+    plan_file: str | None = None
+    plan_phase: str | None = None
+    writeback_commit: str | None = None
     # Test tier -> one line per command of its last run.
     checks: dict[str, str] = Field(default_factory=dict)
     # Reviews done, and the last one's verdict.

@@ -28,12 +28,12 @@ before writing code** and follow it. Where the two differ, this file wins.
 
 ## How to run a piece of work
 
-- If there is a plan (`docs/plans/*`), read its ground rules and Progress table first. Work **one
-  workstream at a time**, then **stop** with a short report so I can review and commit.
+- If there is a plan (`docs/plans/*`), read its Progress table, Decisions and Handoff first. Work **one
+  phase at a time**, then **stop** with a short report so I can review and commit.
 - The report: what changed, what was verified (numbers) and what was not, the files to commit,
   decisions needed from me.
 - Update the docs in the same change when behaviour or architecture changes, and the plan's Progress
-  table when a workstream finishes. Status goes in the plan / status docs, not in the timeless
+  table when a phase finishes. Status goes in the plan / status docs, not in the timeless
   guidelines.
 - When something is learned the hard way (a tool quirk, an incident), add it to "Environment
   quirks" below, or to the standards if it is a coding rule, so the next session doesn't repeat it.
@@ -63,7 +63,7 @@ before writing code** and follow it. Where the two differ, this file wins.
 ## Read first
 
 1. `docs/engineering-standards.md`: the rulebook.
-2. `docs/plans/<current-plan>.md` (from `plan-template.md`): ground rules and Progress table first.
+2. `docs/plans/<current-plan>.md` (from `plan-template.md`): Progress, Decisions and Handoff first.
 
 ## Project hard rules
 
@@ -81,9 +81,9 @@ together, generated clients that go stale, flaky tests that were fixed.>
 ## State (as of <YYYY-MM-DD>)
 
 <Done, next (and where its plan lives), open decisions for me, known gaps. Update after each
-workstream.>
+phase.>
 
-## Definition of done for a workstream
+## Definition of done for a phase
 
 <Exact commands that must be green, in which directories; docs to update. Then the short report and
 stop.>

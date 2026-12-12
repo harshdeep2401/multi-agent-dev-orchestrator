@@ -143,3 +143,17 @@ Checked against Claude Code 2.1.346 with real calls in throwaway folders.
 94. **The planner must be able to take any project document as input** (user's requirement for milestone 8): technical specs, tech stack, feature list, product scope, research notes. Plans are written from these and from conversations with an AI.
 95. **`orch` also drafts plan files** (`orch plan new`) from the project's documents, for the user to review, edit and commit (user's decision; goes beyond spec §1, where plans are written in chat). Part of milestone 8.
 96. **The standard doc structure and plan format are `claude-kit/doc-structure.md`** (agreed by the user). Only the plan file has a fixed format; this is what spec §7.3 asked to agree.
+
+## Milestone 8: plan phases, write-back, plan drafts (2026-12-12)
+
+97. **Write-back marks the phase `done`** (user's decision). The row reaches the base branch only if the PR is merged, so it is true there without a manual edit.
+98. **A phase that isn't ready refuses a full run and only warns with `--plan-only`** (user's decision: they also want to think about later scope). Not ready: `done`, `in review` or `parked`; a dependency not `done` / `in review`; an open question naming the phase in `Needed by`. `orch plan new` is never restricted by this.
+99. **`--phase` takes the plan's ID** (`P2`, `P3a`; `2` means `P2`). Free text given with `--plan` is added to the phase as notes from the user.
+100. **A full run reads the plan and documents from the base branch**, as that is all its worktree has. Plan-only, `plan new` and `plan check` read your checkout.
+101. **The plan file is a protected path for its own run,** so only orch changes it. The write-back commits that one file, not whatever tests left in the worktree. It isn't reviewed: orch's edit is deterministic.
+102. **The coder's handoff is three lists in a JSON schema** (done, not verified, next), from a new read-only session. orch writes the Markdown, so the note can't break the format. It never fails the run: on an error, usage limit or cap, the handoff says it couldn't be drafted.
+103. **Nothing committed means no write-back** (and, as in #89, no review): the phase stays as it was.
+104. **Decision rows are not written yet.** `record_phase_done` can add them; there is nothing to add until the milestone 9 gate records decisions.
+105. **`plan new` answers in a JSON schema and orch renders the file** with IDs `P1`…, so every draft passes `plan check`. It is written uncommitted into your checkout (the one thing orch writes there besides `.orch/`) and never overwrites. `plans.dir` (spec §4.2) is now in the config.
+106. **`docs/private/` is denied to every agent** (Read and Edit), left out of the file list, and refused as `--doc` or in **Docs**. Verified with Claude Code 2.1.346: `Read`, a targeted `Grep`, and a repo-wide `Grep` and `Glob` did not reveal the file.
+107. **Documents are embedded up to 20,000 characters each and 60,000 together;** bigger and binary files are named for the agent to read. A folder means all its files.

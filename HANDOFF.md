@@ -1,47 +1,47 @@
-# Handoff to milestone 8
+# Handoff to milestone 9
 
-Written 2026-12-12, after milestone 7. Read `CLAUDE.md` first (rules), then this. Replace this file
-with the next handoff when milestone 8 ends.
+Written 2026-12-12, after milestone 8. Read `CLAUDE.md` first (rules), then this. Replace this file
+with the next handoff when milestone 9 ends.
 
 ## Where things stand
 
-- Milestones 1–7 are pushed. CI runs them on Linux, macOS and Windows: confirm the latest run
-  is green (`gh run list --limit 1`) before building on it.
-- Works today: `orch config check`, `orch run --plan-only`, and `orch run`: plan, code each step,
-  `fast` tier, fix, commit on an `orch/` branch, `full` tier, review and review fixes. Nothing is
-  pushed.
+- Milestones 1–8 are pushed: confirm the latest CI run is green (`gh run list --limit 1`) before
+  building on it.
+- Works today: `orch config check`, `orch plan new`, `orch plan check`, `orch run` (free text or
+  `--plan --phase`, `--doc`, `--plan-only`). A full run plans, codes, tests, reviews, commits and,
+  for a plan phase, writes the plan file back. Nothing is pushed.
 - A run that needs the user stops in `waiting_decision` (exit code 3). No resume yet.
 
-## Milestone 8 scope (spec §15; details in §7)
+## Milestone 9 scope (spec §15; details in §8–§10)
 
-Plan files: `--plan <file> --phase <n>`, `orch plan check`, and the write-back commit (decisions,
-progress row, handoff drafted by the coder in a short final session).
+Decision gate, notifier channels (console, Telegram, ntfy), bot commands except the queue ones,
+`orch resume` / `status`, limits, push gate, PR body.
 
-- **The planner takes any project document as input** (#94): `--doc` and the plan's `Docs` line.
-- **`orch plan new`** drafts a plan file from documents, for review before it is committed (#95).
-
-## Doc structure and plan format: agreed (#96)
-
-`claude-kit/doc-structure.md` is what `orch plan new`, `orch plan check` and `--plan --phase`
-follow. Still to do: bring `claude-kit/plan-template.md` and `claude-kit/README.md` in line, and
-deny agents reads of `docs/private/`: a planner run in the user's checkout (`--plan-only`, and
-probably `plan new`) can read gitignored files that aren't named like secrets.
+- **Verify first** (spec §3): `gh` flags and the Telegram Bot API, from the real tool or docs.
+- Telegram needs a bot token and the user's numeric id from the user: ask early.
 
 ## Already there to build on
 
 | Need | Use |
 |---|---|
-| Put the phase in the planner's prompt | `roles/planner.build_prompt` |
-| Commit on the run branch | `Git.commit_all`; `work.Work._commit` also refuses secrets |
-| A short final coder session | `roles/coder.Coder.run`, but it has its own schema: add a handoff schema |
-| Where the write-back goes | `loop.run_task`, after `_review` returns (approved) |
-| Data for the handoff | `state.checks`, `state.verdict`, `review.json`, `config.tests.manual` |
+| The places a run stops | `loop.run_task` `stop(...)`, `context.StopRun` |
+| Questions with options and a recommendation | `plan.OpenQuestion` (planner and reviewer, #88) |
+| Decision rows in the plan | `planfile.record_phase_done(..., decisions)`; `writeback.write_back` passes none yet |
+| Where a run got to | `state.json`: `phase`, `steps`, `fixes`, `plan_file`, `plan_phase` |
+| Resuming a coder session | `state.steps[].session_id` |
+| Pushing | `Git.push` (guarded, explicit refspec) |
+| PR body data | `state.checks`, `state.verdict`, `review.json`, `config.tests.manual` |
+
+Resume must rebuild the brief (`brief.make_brief`) from the plan as committed: if the plan changed
+on the base branch since the run started, decide what wins before coding it.
 
 ## Not verified
 
-- `request_changes` with the real CLI: the one real review approved. The loop is covered by
-  fakes only.
-- The GPU lock between two real `orch` processes (tested with a second lock holder).
+- With the real CLI, one plan was drafted and one phase run end to end (all roles Sonnet, a tiny
+  Python repo). Not tried: a real plan of yours, documents over the size cap, a binary document,
+  `request_changes` from the reviewer.
+- `docs/private/` denial: verified on Windows only.
+- The GPU lock between two real `orch` processes.
 - A codex reviewer in a full run (future scope, #93).
 - `--restricted` with a named account (`CLAUDE_CONFIG_DIR`): no account is configured on this PC.
 - A real run on a Node project (lockfiles, `npm.cmd`, long installs in a fresh worktree).
@@ -51,18 +51,17 @@ probably `plan new`) can read gitignored files that aren't named like secrets.
 - Test commands run coder-written code as the user, unconfined, with the test secrets.
 - Files the tests leave in the worktree can be read by the coder and the reviewer unless their
   name looks secret.
-- A `codex` reviewer named by a repo is not confined on Windows. Allowed on purpose; testing it
-  is future scope (#93).
+- A `codex` reviewer named by a repo is not confined on Windows (#93).
 - When the coder says it can't fix a failure and changes nothing, orch still uses every attempt.
 - The coder can't install packages or edit `.env.example` (#73, #75).
-- A plan with open questions can only be answered by rewording the task.
+- Open questions are answered by editing the plan (or the task) and starting a new run.
 
 ## Things that cost time
 
 - A real call uses the subscription's quota; a 5-hour limit can stop real-CLI checks.
+- The test helper `git()` decodes with the Windows code page; read files with non-ASCII text
+  through `orch.git_ops.Git`.
 - `git status` only re-reads a file whose timestamp changed. A test that expects a content
   difference must move the mtime.
 - Tests must redirect the home folder: run worktrees default to `~/orch-worktrees`.
-- A check script outside the repo can't import the repo's modules without adding the working
-  folder to `sys.path`.
-- After a push, confirm CI with `gh run watch`; action versions must be exact tags.
+- The full check now takes about 4–5 minutes on Windows.

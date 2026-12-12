@@ -10,7 +10,8 @@ Verified against Claude Code 2.1.332 and 2.1.346 (see DECISIONS.md, milestones 3
 - ``--restricted`` confines the file tools to the working directory, ignores user, project and
   local settings (so the target repo's hooks never run) and protects tool-configuration
   files; ``--strict-mcp-config`` skips its ``.mcp.json`` servers;
-- ``--settings`` still applies under ``--restricted`` and denies secret files and ``.git``.
+- ``--settings`` still applies under ``--restricted`` and denies secret files,
+  ``docs/private/`` and ``.git``.
 """
 
 from __future__ import annotations
@@ -52,6 +53,8 @@ SECRET_FILE_GLOBS = (
     "secrets.json",
     "secrets.toml",
 )
+# The user's private documents (claude-kit/doc-structure.md): never read or written.
+PRIVATE_GLOBS = ("docs/private/**",)
 # In a worktree `.git` is a file pointing at the real repository: never to be rewritten.
 NO_EDIT_GLOBS = (".git", ".git/**")
 
@@ -60,6 +63,8 @@ CONFINEMENT_SETTINGS: dict[str, Any] = {
         "deny": [
             *(f"Read({g})" for g in SECRET_FILE_GLOBS),
             *(f"Edit({g})" for g in SECRET_FILE_GLOBS),
+            *(f"Read({g})" for g in PRIVATE_GLOBS),
+            *(f"Edit({g})" for g in PRIVATE_GLOBS),
             *(f"Edit({g})" for g in NO_EDIT_GLOBS),
         ],
         "blockReadsOutsideWorkingDirectories": True,

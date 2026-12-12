@@ -205,6 +205,16 @@ class Git:
         self.run("commit", "--quiet", "--file", "-", input_text=message)
         return self.rev("HEAD")
 
+    def commit_paths(self, paths: Sequence[str], message: str, base_branch: str) -> str | None:
+        """Commit just these files on the current work branch. None if they didn't change."""
+        assert_work_branch(self.current_branch(), base_branch)
+        literal = [f":(literal){p}" for p in paths]
+        self.run("add", "--", *literal)
+        if self.succeeds("diff", "--cached", "--quiet", "--", *literal):
+            return None
+        self.run("commit", "--quiet", "--file", "-", "--only", "--", *literal, input_text=message)
+        return self.rev("HEAD")
+
     def push(self, branch: str, base_branch: str, remote: str = "origin") -> None:
         assert_work_branch(branch, base_branch)
         # Explicit refspec: push exactly this branch to the same name, nothing else.

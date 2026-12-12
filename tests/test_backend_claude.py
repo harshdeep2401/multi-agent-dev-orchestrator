@@ -102,7 +102,15 @@ def test_every_role_is_confined(tmp_path: Path, mode: str) -> None:
     permissions = json.loads(argv[argv.index("--settings") + 1])["permissions"]
     assert permissions["blockReadsOutsideWorkingDirectories"] is True
     assert permissions["blockWritesOutsideWorkingDirectories"] is True
-    for rule in ("Read(.env*)", "Edit(.env*)", "Read(*.pem)", "Edit(.git)", "Edit(.git/**)"):
+    for rule in (
+        "Read(.env*)",
+        "Edit(.env*)",
+        "Read(*.pem)",
+        "Edit(.git)",
+        "Edit(.git/**)",
+        "Read(docs/private/**)",
+        "Edit(docs/private/**)",
+    ):
         assert rule in permissions["deny"]
 
 

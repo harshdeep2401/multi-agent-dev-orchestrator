@@ -8,10 +8,12 @@ from typing import Annotated, NoReturn
 import typer
 
 from orch import __version__
+from orch.brief import find_documents, repo_path
 from orch.checks import Status, find_repo_root, has_failures, run_checks
 from orch.config import ConfigError, OrchestratorConfig, load_config
-from orch.git_ops import GitError
-from orch.loop import RunOutcome, run_plan_only, run_task
+from orch.git_ops import Git, GitError
+from orch.loop import RunOutcome, run_plan_draft, run_plan_only, run_task
+from orch.planfile import FINISHED, parse_plan
 from orch.roles.reviewer import Review
 from orch.state import RunStore
 
@@ -23,6 +25,8 @@ app = typer.Typer(
 )
 config_app = typer.Typer(help="Inspect and validate the config files.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
+plan_app = typer.Typer(help="Draft and check plan files.", no_args_is_help=True)
+app.add_typer(plan_app, name="plan")
 
 RepoOption = Annotated[
     Path,
@@ -39,6 +43,11 @@ RepoOption = Annotated[
 # The run is waiting for you (a decision or a usage limit), as opposed to having failed.
 EXIT_STOPPED = 3
 
+DocOption = Annotated[
+    list[str] | None,
+    typer.Option("--doc", help="A document (or folder) to give the planner. Repeatable."),
+]
+
 _STATUS_LABEL = {Status.OK: "[ok]  ", Status.WARN: "[warn]", Status.FAIL: "[FAIL]"}
 
 
@@ -49,6 +58,18 @@ def _count(n: int, noun: str) -> str:
 def _not_implemented(command: str, milestone: int) -> NoReturn:
     typer.echo(f"`orch {command}` is not implemented yet (milestone {milestone}).", err=True)
     raise typer.Exit(code=2)
+
+
+def _in_repo(root: Path, name: str) -> str:
+    """A path as typed: from the repo root, else from the current directory."""
+    if not (root / name).exists() and Path(name).exists():
+        return str(Path(name).resolve())
+    return name
+
+
+def _fail(message: object) -> NoReturn:
+    typer.echo(str(message), err=True)
+    raise typer.Exit(code=1)
 
 
 def _version_callback(value: bool) -> None:
@@ -77,7 +98,17 @@ def init(repo: RepoOption = Path(".")) -> None:
 
 @app.command()
 def run(
-    task: Annotated[str, typer.Argument(help="What you want done, in plain language.")],
+    task: Annotated[
+        str,
+        typer.Argument(help="What you want done. With --plan: optional notes for the phase."),
+    ] = "",
+    plan_file: Annotated[
+        str | None, typer.Option("--plan", help="A plan file; runs one of its phases.")
+    ] = None,
+    phase: Annotated[
+        str | None, typer.Option("--phase", help="The phase to run, e.g. P2 (or 2).")
+    ] = None,
+    doc: DocOption = None,
     plan_only: Annotated[
         bool, typer.Option("--plan-only", help="Run the planner only; make no code changes.")
     ] = False,
@@ -86,7 +117,7 @@ def run(
     ] = False,
     repo: RepoOption = Path("."),
 ) -> None:
-    """Plan TASK, then code, test and review it on a new orch/ branch.
+    """Plan TASK (or one plan phase), then code, test and review it on a new orch/ branch.
 
     The PR is not built yet: nothing is pushed.
     """
@@ -94,20 +125,25 @@ def run(
     try:
         config = load_config(root)
     except ConfigError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
-    if not task.strip():
-        typer.echo("The task is empty.", err=True)
-        raise typer.Exit(code=1)
+        _fail(exc)
+    plan_file = _in_repo(root, plan_file) if plan_file else None
+    docs = [_in_repo(root, d) for d in doc or []]
     if not (plan_only or dry_run):
-        _full_run(root, task, config)
+        _full_run(root, task, config, plan_file, phase, docs)
         return
 
     try:
-        outcome = run_plan_only(root, task, echo=typer.echo, config=config)
-    except ConfigError as exc:  # user config or account problem; nothing was started
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
+        outcome = run_plan_only(
+            root,
+            task,
+            plan_file=plan_file,
+            phase=phase,
+            docs=docs,
+            echo=typer.echo,
+            config=config,
+        )
+    except (ConfigError, GitError) as exc:  # config, plan or account problem; nothing started
+        _fail(exc)
     run_dir = RunStore(root).run_dir(outcome.state.run_id)
     if outcome.plan is None:
         typer.echo(f"orch: planning failed: {outcome.error}", err=True)
@@ -129,12 +165,26 @@ def run(
     typer.echo(f"orch: full plan: {run_dir / 'plan.md'}")
 
 
-def _full_run(root: Path, task: str, config: OrchestratorConfig) -> None:
+def _full_run(
+    root: Path,
+    task: str,
+    config: OrchestratorConfig,
+    plan_file: str | None,
+    phase: str | None,
+    docs: list[str],
+) -> None:
     try:
-        outcome = run_task(root, task, echo=typer.echo, config=config)
+        outcome = run_task(
+            root,
+            task,
+            plan_file=plan_file,
+            phase=phase,
+            docs=docs,
+            echo=typer.echo,
+            config=config,
+        )
     except (ConfigError, GitError) as exc:  # the repo isn't ready; nothing was started
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from None
+        _fail(exc)
     state = outcome.state
     run_dir = RunStore(root).run_dir(state.run_id)
     if not outcome.ok:
@@ -150,6 +200,8 @@ def _full_run(root: Path, task: str, config: OrchestratorConfig) -> None:
         f"({_count(state.agent_calls, 'agent call')})"
     )
     typer.echo(f"orch: worktree: {state.worktree}")
+    if state.writeback_commit:
+        typer.echo(f"orch: {state.plan_file} updated: its Handoff lists what was not checked")
     if outcome.review is None:
         typer.echo("orch: nothing was committed, so there was nothing to review.")
     else:
@@ -177,6 +229,77 @@ def _show_what_is_open(outcome: RunOutcome) -> None:
         for option in question.options:
             typer.echo(f"       - {option}", err=True)
         typer.echo(f"       recommended: {question.recommendation}", err=True)
+
+
+@plan_app.command("check")
+def plan_check(
+    file: Annotated[str, typer.Argument(help="The plan file.")], repo: RepoOption = Path(".")
+) -> None:
+    """Check a plan file against the format `orch run --plan` reads."""
+    root = find_repo_root(repo)
+    try:
+        path = repo_path(root, _in_repo(root, file), "plan")
+        plan = parse_plan((root / path).read_text(encoding="utf-8"), path)
+        find_documents(root, plan.docs, committed=None)
+    except (ConfigError, OSError, UnicodeDecodeError) as exc:
+        _fail(exc)
+    typer.echo(f"orch: {path}: ok, {_count(len(plan.phases), 'phase')}")
+    for item in plan.phases.values():
+        blockers = plan.blockers(item)
+        if not blockers:
+            state = "ready"
+        elif item.status in FINISHED or item.status == "parked":
+            state = item.status
+        else:
+            state = "waiting"
+        typer.echo(f"  {item.id}. {item.title} [{state}]")
+        for blocker in blockers:
+            if not blocker.startswith(f"{item.id} is marked"):
+                typer.echo(f"       waits: {blocker}")
+    base = _base_branch(root)
+    if base and not Git(root).succeeds("diff", "--quiet", base, "--", path, *plan.docs):
+        typer.echo(f"orch: note: differs from {base}; a run reads what is committed there")
+    elif base and not Git(root).succeeds("cat-file", "-e", f"{base}:{path}"):
+        typer.echo(f"orch: note: not committed on {base}; commit it before running a phase")
+
+
+def _base_branch(root: Path) -> str | None:
+    """For the "is it committed?" note; None without a usable config and branch."""
+    try:
+        base = load_config(root).base_branch
+        return base if Git(root).branch_exists(base) else None
+    except (ConfigError, GitError):
+        return None
+
+
+@plan_app.command("new")
+def plan_new(
+    topic: Annotated[str, typer.Argument(help="What the plan is for, in a few words.")],
+    doc: DocOption = None,
+    note: Annotated[
+        str, typer.Option("--note", help="Anything else the planner should know or consider.")
+    ] = "",
+    repo: RepoOption = Path("."),
+) -> None:
+    """Draft a plan file from your documents, for you to edit and commit."""
+    root = find_repo_root(repo)
+    try:
+        outcome = run_plan_draft(
+            root,
+            topic,
+            docs=[_in_repo(root, d) for d in doc or []],
+            note=note,
+            echo=typer.echo,
+        )
+    except (ConfigError, GitError) as exc:
+        _fail(exc)
+    if outcome.path is None:
+        _fail(f"orch: drafting failed: {outcome.error}")
+    typer.echo(f"orch: draft written: {outcome.path} (not committed)")
+    typer.echo(
+        "orch: next: answer its open questions, edit the phases, "
+        f"`orch plan check {outcome.path}`, then commit it."
+    )
 
 
 @app.command()

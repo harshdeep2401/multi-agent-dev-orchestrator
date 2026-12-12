@@ -6,14 +6,16 @@ Copy what you need into a project.
 |------|---------|------------|
 | `CLAUDE.md` | `<repo>/CLAUDE.md` | Working rules (loaded automatically by Claude Code) + a project-context section to fill in |
 | `engineering-standards.md` | `<repo>/docs/engineering-standards.md` | The code rulebook; `CLAUDE.md` tells Claude to read it first |
-| `plan-template.md` | `<repo>/docs/plans/<plan>.md` | Optional: for larger work, one workstream at a time |
+| `doc-structure.md` | (read, don't copy) | The standard doc layout and the plan file format `orch` reads |
+| `plan-template.md` | `<repo>/docs/plans/YYYY-MM-<topic>.md` | An empty plan file in that format: phases, progress, decisions, handoff |
 
 ## Using it in a project
 
 1. Copy `CLAUDE.md` to the repo root and `engineering-standards.md` into `docs/`.
 2. Fill in the "Project context" half of `CLAUDE.md` (or ask Claude to, after it reads the repo).
    Delete the standards sections that don't apply to the stack.
-3. For larger work, ask Claude to write a plan from `plan-template.md`.
+3. For larger work, ask Claude to write a plan from `plan-template.md`, or draft one with
+   `orch plan new` and check it with `orch plan check`.
 
 ## Notes
 

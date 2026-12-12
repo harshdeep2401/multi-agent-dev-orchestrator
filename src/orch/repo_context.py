@@ -42,6 +42,7 @@ _SECRET_NAME = re.compile(
     re.IGNORECASE,
 )
 
+PRIVATE_DIR = "docs/private/"
 MAX_FILES_LISTED = 400
 MAX_KEY_FILE_CHARS = 4_000
 MAX_INSTRUCTIONS_CHARS = 20_000
@@ -53,9 +54,14 @@ _TEMPLATE_SUFFIX = re.compile(r"\.(example|sample|template|dist)$", re.IGNORECAS
 # Every delimiter tag orch wraps repo content in.
 _DELIMITERS = re.compile(
     r"<(/?)\s*(repo_context|file_list|file|project_rules|diff|command_output|test_results"
-    r"|review_issues)\b",
+    r"|review_issues|task|document)\b",
     re.IGNORECASE,
 )
+
+
+def is_private_path(path: str) -> bool:
+    """``docs/private/``: contracts, prices, contacts. Agents never read it."""
+    return path.replace("\\", "/").lower().startswith(PRIVATE_DIR)
 
 
 def is_secret_path(path: str) -> bool:
@@ -113,7 +119,7 @@ class RepoContext:
 
 def build_repo_context(repo_root: Path, instructions_file: str) -> RepoContext:
     tracked = Git(repo_root).run("ls-files", "-z").split("\0")
-    files = sorted(f for f in tracked if f and not is_secret_path(f))
+    files = sorted(f for f in tracked if f and not (is_secret_path(f) or is_private_path(f)))
     key_files: dict[str, str] = {}
     for name in KEY_FILES:
         path = repo_root / name
