@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from orch.backends.base import AgentBackend, AgentRequest
-from orch.config import ModelConfig, OrchestratorConfig
+from orch.config import OrchestratorConfig, RoleConfig
 from orch.plan import MAX_STEPS, PLAN_JSON_SCHEMA, Plan
 from orch.repo_context import RepoContext
 from orch.roles.base import AgentCaller
@@ -91,7 +91,7 @@ def _describe(exc: ValidationError) -> str:
 @dataclass
 class Planner:
     backend: AgentBackend
-    model: ModelConfig
+    role: RoleConfig
     caller: AgentCaller
     config: OrchestratorConfig
     workdir: Path
@@ -108,8 +108,8 @@ class Planner:
                 self.backend,
                 AgentRequest(
                     prompt=prompt,
-                    model=self.model.model,
-                    reasoning_effort=self.model.reasoning_effort,
+                    model=self.role.model,
+                    effort=self.role.effort,
                     workdir=self.workdir,
                     mode="read_only",
                     log_dir=self.log_dir,

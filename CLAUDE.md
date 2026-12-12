@@ -81,14 +81,16 @@ model call is faked), `scripts/check.py`.
 
 ## State (as of 2026-12-12)
 
-- Done: milestones 1–3 (committed) and milestone 4, the Windows port (awaiting review, not
-  committed). Checks green: Windows 311 passed / 0 skipped, Linux 309 passed / 2 skipped
-  (Windows-only tests). Real plan-only run with Claude Opus on Windows succeeded on the demo repo.
+- Done: milestones 1–4 (committed) and milestone 5, accounts and user config (awaiting review,
+  not committed). Checks green: Windows 344 passed / 0 skipped, Linux 342 passed / 2 skipped.
+  Real runs on Windows with the `claude-work` account succeeded and paused correctly on its
+  usage limit.
 - **Claude Code only for now** (#49): new work targets `claude_code`; the Codex backend stays as
   built but is not ported or extended until I bring it back into scope.
-- After milestone 4 is approved: remove from WSL (my request): Claude Code + login, gh, Codex +
-  logins, nvm/node, uv, caches, and the old repo copies under `~/code`. WSL itself stays.
-- Next: milestone 5: accounts and user config.
+- Due now that milestone 4 is committed (ask before deleting): remove from WSL (my request):
+  Claude Code + login, gh, Codex + logins, nvm/node, uv, caches, and the old repo copies under
+  `~/code`. WSL itself stays.
+- Next: milestone 6: coder, fix loop, confinement, tiers.
 
 ## Definition of done for a milestone
 

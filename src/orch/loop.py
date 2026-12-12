@@ -5,21 +5,22 @@ The coder steps, review loop, decision gate and PR are added in milestones 4-6.
 
 from __future__ import annotations
 
-import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from orch.accounts import agent_environ, resolve_accounts
 from orch.backends import BackendFactory, make_backend
 from orch.budget import BudgetExceededError
-from orch.config import API_KEY_ENV_VARS, OrchestratorConfig, load_config
-from orch.env import child_environ
+from orch.config import OrchestratorConfig, load_config
+from orch.ledger import UsageLedger
 from orch.plan import Plan, protected_hits_in_plan, render_markdown
 from orch.repo_context import build_repo_context
 from orch.roles.base import AgentCaller, UsageLimitError
 from orch.roles.planner import Planner, PlannerError
 from orch.state import RunState, RunStore, atomic_write_json, atomic_write_text
+from orch.user_config import UserConfig, load_user_config
 
 # Console output: one line per phase (spec §10). Tests pass a list's append.
 Echo = Callable[[str], None]
@@ -42,14 +43,6 @@ class PlanOutcome:
         return bool(self.plan and (self.plan.open_questions or self.protected))
 
 
-def agent_environ(
-    config: OrchestratorConfig, base: Mapping[str, str] | None = None
-) -> dict[str, str]:
-    """Environment for agent CLIs: no API keys (would switch billing), no notification secrets."""
-    remove = [*API_KEY_ENV_VARS, *config.notifications.secret_env_vars()]
-    return child_environ(remove, base=os.environ if base is None else base)
-
-
 def run_plan_only(
     repo_root: Path,
     task: str,
@@ -58,27 +51,39 @@ def run_plan_only(
     clock: Callable[[], datetime] = datetime.now,
     backend_factory: BackendFactory | None = None,
     config: OrchestratorConfig | None = None,
+    user_config: UserConfig | None = None,
+    ledger: UsageLedger | None = None,
 ) -> PlanOutcome:
     """Plan ``task`` without changing any code. The planner reads the repo, read-only."""
     backend_factory = backend_factory or make_backend
     config = config or load_config(repo_root)
+    user_config = user_config or load_user_config()
+    # Before the run is created: a bad account name is a config error, not a failed run.
+    account = resolve_accounts(config, user_config)["planner"]
     store = RunStore(repo_root)
     state = store.create(task, base_branch=config.base_branch, now=clock(), plan_only=True)
     run_dir = store.run_dir(state.run_id)
     echo(f"orch: run {state.run_id} (plan only)")
 
-    role = config.models.planner
+    role = config.roles.planner
     planner = Planner(
-        backend=backend_factory(role.backend, agent_environ(config)),
-        model=role,
-        caller=AgentCaller(store=store, state=state, limits=config.limits, clock=clock),
+        backend=backend_factory(role.backend, agent_environ(user_config, account)),
+        role=role,
+        caller=AgentCaller(
+            store=store,
+            state=state,
+            limits=config.limits,
+            clock=clock,
+            ledger=ledger or UsageLedger(),
+            account=account.name,
+        ),
         config=config,
         workdir=repo_root,
         log_dir=store.logs_dir(state.run_id),
         timeout_s=config.limits.agent_timeout_minutes * 60,
     )
     store.transition(state, "planning", f"{role.backend}/{role.model}", clock())
-    echo(f"orch: planning with {role.backend} / {role.model} ...")
+    echo(f"orch: planning with {role.backend} / {role.model} ({account.name}) ...")
 
     try:
         plan = planner.plan(task, build_repo_context(repo_root, config.instructions_file))

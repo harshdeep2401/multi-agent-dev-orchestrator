@@ -56,7 +56,7 @@ def _request(tmp_path: Path, **kw: object) -> AgentRequest:
         "log_dir": tmp_path / "logs",
         "label": "review-1",
         "timeout_s": 30,
-        "reasoning_effort": "medium",
+        "effort": "medium",
     }
     return AgentRequest(**{**defaults, **kw})  # type: ignore[arg-type]
 
@@ -94,7 +94,7 @@ def test_read_only_argv(tmp_path: Path) -> None:
 
 def test_no_effort_no_schema(tmp_path: Path) -> None:
     argv = CodexBackend({}).build_argv(
-        _request(tmp_path, reasoning_effort=None), tmp_path / "s", tmp_path / "l"
+        _request(tmp_path, effort=None), tmp_path / "s", tmp_path / "l"
     )
     assert "-c" not in argv
     assert "--output-schema" not in argv

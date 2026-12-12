@@ -18,7 +18,7 @@ Mode = Literal["read_only", "edit"]
 # Seen when a subscription's usage window is used up. Only checked on failed calls, so a
 # task that is *about* rate limiting can't trigger it.
 _USAGE_LIMIT = re.compile(
-    r"usage limit|limit reached|hit your (?:usage )?limit|rate[ -]?limit|quota|too many requests"
+    r"usage limit|limit reached|hit your (?:[\w-]+ )?limit|rate[ -]?limit|quota|too many requests"
     r"|\b429\b|resets? (?:at|in)\b",
     re.IGNORECASE,
 )
@@ -38,7 +38,7 @@ class AgentRequest:
     # Prefix for this call's log files, e.g. "planner-1" or "step2-coder-attempt1".
     label: str
     timeout_s: float
-    reasoning_effort: str | None = None
+    effort: str | None = None
     # JSON Schema the final answer must match; the result's `structured` holds the parsed JSON.
     output_schema: dict[str, Any] | None = None
     # Continue an earlier session instead of starting a fresh one.

@@ -9,12 +9,13 @@ Everything runs **on your machine, on your subscriptions**: Claude Code (Claude 
 Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call billing.
 
 > **Status legend:** ✅ built · 🚧 next milestones · 💡 planned after v1.
-> Built so far: milestones 1–4 (config, `orch config check`, git worktrees, command runner,
-> Claude/Codex backends, planner, run state, `orch run --plan-only`, Windows native support).
+> Built so far: milestones 1–5 (config, `orch config check`, git worktrees, command runner,
+> Claude/Codex backends, planner, run state, `orch run --plan-only`, Windows native support,
+> named accounts, user config, usage ledger).
 >
 > **Spec v2 (`ORCHESTRATOR_SPEC_V2.md`) is now the source of truth.** Sections 1–11 below still
 > describe the v1 design as built; each is rewritten when the v2 milestone that changes it lands
-> (Windows native, named accounts, test tiers, plan phases, Telegram, `orch serve`). The
+> (test tiers, plan phases, Telegram, `orch serve`). The
 > milestone plan in §12 is already the v2 one.
 
 ---
@@ -39,7 +40,7 @@ Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call bi
  └───────────────────────────────────────────────────────────────────────────────┘
           │                                    │
           ▼                                    ▼
-  ~/code/myapp            (your checkout,      ~/code/myapp-orch-worktrees/<run-id>
+  ~/code/myapp            (your checkout,      ~/orch-worktrees/myapp/<run-id>
    untouched; holds       .orch/ run logs)      (branch orch/add-csv-export-…;
    orchestrator.yaml,                            all agent work happens here)
    AGENTS.md)
@@ -53,7 +54,7 @@ Three ideas carry the whole design:
 2. **Rules are enforced in code, not prompts.** Branch protection, limits, protected paths,
    secret scrubbing: all checked by orch before and after each agent call. Prompts only
    *describe* the rules; code makes sure they hold.
-3. **Every role is swappable.** A role is "a backend + a model + an effort level" in config.
+3. **Every role is swappable.** A role is "a backend + a model + an effort level + an account".
    Planner, coder and reviewer can each use Claude Code or Codex with any model.
 
 ---
@@ -63,8 +64,11 @@ Three ideas carry the whole design:
 | Module | Job | Status |
 |---|---|---|
 | `cli.py` | `orch` commands (Typer). Thin: parses args, calls the modules below. | ✅ stubs + `config check` |
+| `user_config.py` | User-level `config.yaml`: accounts, repos, worktrees root, notification channels; its locations. | ✅ |
+| `accounts.py` | Role → account; the environment each agent process gets. | ✅ |
+| `ledger.py` | Usage ledger, one locked JSONL file per account, shared by all runs. | ✅ |
 | `config.py` | `orchestrator.yaml` schema (Pydantic). Strict: unknown/duplicate keys are errors. | ✅ |
-| `checks.py` | `orch config check`: config, git, CLIs + logins, commands, notification vars; on Windows also Git Bash, long paths, Defender exclusion (warnings). | ✅ |
+| `checks.py` | `orch config check`: config, git, CLIs, the login of every account, commands, notification vars; on Windows also Git Bash, long paths, Defender exclusion (warnings). | ✅ |
 | `env.py` | Secrets from env / `.env`; builds the scrubbed environment for every child process. | ✅ |
 | `logging_utils.py` | `redact()`: removes known secret values and credential-shaped strings. | ✅ |
 | `paths.py` | Glob matching for `protected_paths` (`**`, `*`, `?`, anchored at repo root). | ✅ |
@@ -75,7 +79,7 @@ Three ideas carry the whole design:
 | `backends/` | `claude_code` and `codex` adapters behind one `AgentBackend` interface. | ✅ read-only · edit mode M4 |
 | `repo_context.py` | Bounded repo summary for the planner; secrets excluded, content delimited. | ✅ |
 | `plan.py` | Plan model + strict JSON schema, validation, protected-path check, `plan.md`. | ✅ |
-| `roles/base.py` | `AgentCaller`: budget check before and usage record after every call. | ✅ |
+| `roles/base.py` | `AgentCaller`: budget check before, usage record (run and account ledger) after every call. | ✅ |
 | `roles/planner.py` | Task + repo summary + rules → validated plan (one retry). | ✅ |
 | `roles/coder.py` | Implements one step in the worktree; fixes test failures. | 🚧 M4 |
 | `roles/reviewer.py` | Diff + test results + plan → structured review (JSON schema). | 🚧 M5 |
@@ -163,9 +167,11 @@ Both CLIs were checked on this machine (Claude Code 2.1.332, Codex 0.172):
 
 Rules for every agent process:
 
-- **Environment is scrubbed** ✅ (`env.child_environ`): `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-  `CODEX_API_KEY` and all notification secrets are removed. If an API key leaked through,
-  the CLI would bill the API instead of your subscription.
+- **Environment is scrubbed** ✅ (`accounts.agent_environ`): API keys, every variable that
+  would override the subscription login (auth tokens, cloud providers, profiles, base URL),
+  the parent Claude Code session's messaging socket and notification secrets are removed.
+- **Named account** ✅: the role's account sets `CLAUDE_CONFIG_DIR`; without one the CLI's
+  default login is used. Codex accounts aren't supported yet.
 - **Working directory is the worktree**, never your checkout, never orch itself.
 - **Hard timeout** (`agent_timeout_minutes`) with whole-process-tree kill ✅ (`proc.py`).
 - **Untrusted content:** repo files and tool output are passed as clearly-delimited data.
@@ -206,8 +212,8 @@ Detach with `Ctrl+b d`; the run continues. `tmux attach` brings it back.
 
 ## 5. Git model ✅
 
-- Worktrees live in a **sibling directory**: `~/code/myapp-orch-worktrees/<run-id>/`
-  (override with `worktree_root`). One directory per run, removable after the PR.
+- Worktrees live under `worktrees_root` from your user config (default `~/orch-worktrees`):
+  `<worktrees_root>/<repo>/<run-id>/`. One directory per run, removable after the PR.
 - Windows: orch's git calls pass `-c core.longpaths=true`; creating a worktree and every call
   inside it also pass `-c core.autocrlf=false`, so line endings come from `.gitattributes`.
   The user's checkout is read with its own settings (a CRLF `autocrlf=true` checkout is clean).
@@ -239,13 +245,13 @@ Detach with `Ctrl+b d`; the run continues. `tmux attach` brings it back.
 Triggered by: planner open questions, protected-path changes, reviewer
 `needs_human_decision`, retries used up, or any limit reached.
 
-1. orch saves state, writes the question to `decisions.md`, and notifies every configured
-   channel (`console`, `desktop`, `ntfy` (phone push), `telegram`, `discord`, `webhook`).
+1. orch saves state, writes the question to `decisions.md`, and notifies `console`,
+   `telegram` and `ntfy` (spec v2 §9).
 2. If the terminal is open, it waits for a numbered answer there.
 3. Otherwise answer later with `orch resume <run-id>`.
 
-Channel secrets (ntfy topic URL, bot tokens, webhook URLs) are read from environment
-variables whose *names* are in the config ✅; the values never appear in config or logs.
+Channels are set up in the user config; their secrets are read from environment variables
+whose *names* are in that file ✅. Values never appear in config or logs.
 
 ## 8. Limits 🚧 (schema ✅)
 
@@ -266,44 +272,55 @@ variables whose *names* are in the config ✅; the values never appear in config
 ```
 ~/code/myapp/                      your repo (the target)
 ├── orchestrator.yaml              per-project config (always protected)
-├── AGENTS.md                      rules for the agents (always protected; Codex reads it)
-├── CLAUDE.md                      "@AGENTS.md": Claude Code reads the same rules
+├── AGENTS.md                      rules for the agents (always protected)
 └── .orch/                         gitignored
     └── runs/<run-id>/
-        ├── state.json             phase, step, attempts, session ids, counters
+        ├── state.json             phase, attempts, counters, history
         ├── plan.json
-        ├── decisions.md
-        ├── review.json
-        ├── cost.json              tokens / notional cost per call
+        ├── calls.jsonl            one line per agent call, with its account
+        ├── cost.json              tokens / notional cost
         └── logs/                  agent sessions and every command run
 
-~/code/myapp-orch-worktrees/<run-id>/   the run's checkout on orch/… (agents work here)
+~/orch-worktrees/myapp/<run-id>/   the run's checkout on orch/… (agents work here)
+
+%APPDATA%\orch\config.yaml        your accounts and machine settings (never in a repo)
+%LOCALAPPDATA%\orch\usage\        usage ledger, one file per account
 ```
 
-## 10. Configuration (target repo)
+## 10. Configuration
+
+Target repo (`orchestrator.yaml`):
 
 ```yaml
 project_name: myapp
 base_branch: main
 instructions_file: AGENTS.md
 
-models:                     # any backend + any model, per role
-  planner:  { backend: claude_code, model: claude-opus-5-5 }
-  coder:    { backend: claude_code, model: claude-sonnet-5-5 }
-  reviewer: { backend: codex,       model: gpt-6-luna, reasoning_effort: medium }
+roles:                      # backend + model + effort + account, per role
+  planner:  { backend: claude_code, model: opus,   account: claude-work }
+  coder:    { backend: claude_code, model: sonnet, account: claude-work }
+  reviewer: { backend: codex, model: gpt-6-luna, effort: medium }
 
-commands:                   # run in this order; all must pass
-  install: "npm ci"
-  lint:    "npm run lint"
-  test:    "npm test"
+commands:                   # run in this order; all must pass (tiers from milestone 6)
+  lint: "npm run lint"
+  test: "npm test"
 
 limits: { max_fix_attempts_per_step: 3, max_review_rounds: 2, max_agent_calls: 40 }
 
 protected_paths: ["prisma/schema.prisma", "**/auth/**", ".github/workflows/**"]
-
-notifications:
-  method: [console, ntfy]   # ntfy reads its topic URL from $ORCH_NTFY_URL
 ```
+
+User level (`config.yaml`, all optional):
+
+```yaml
+accounts:
+  claude-personal: { backend: claude_code, config_dir: "C:/Users/me/.claude" }
+  claude-work:     { backend: claude_code, config_dir: "C:/Users/me/.claude-work" }
+worktrees_root: "D:/orch-worktrees"
+```
+
+It also takes `repos`, `concurrency`, `telegram`, `ntfy`, `usage_limit` and `retention`
+(spec §4.1): validated now, used from milestones 9–10.
 
 ## 11. Security guardrails (summary)
 
@@ -311,7 +328,7 @@ notifications:
 |---|---|
 | Never write to `base_branch`; only `orch/…` branches | `git_ops.assert_work_branch` ✅ |
 | Your checkout is never modified; agents work in a worktree | `git_ops.create_worktree` ✅ |
-| No API keys or notification secrets reach agents or commands | `env.child_environ` ✅ |
+| No API keys, login overrides or notification secrets reach agents | `accounts.agent_environ` ✅ |
 | `.env` committed → `config check` fails | `checks.py` ✅ |
 | Secrets redacted from all output | `logging_utils.redact` ✅ |
 | Protected paths always include `orchestrator.yaml` + `AGENTS.md` | `config.py` ✅ |
@@ -327,10 +344,10 @@ notifications:
 |---|---|---|
 | 1 | Skeleton: packaging, CLI, config, `orch config check` | ✅ |
 | 2 | Git worktrees + command runner with output trimming | ✅ |
-| 3 | Backends + planner, structured plan, `orch run --plan-only` | ✅ (not yet committed) |
+| 3 | Backends + planner, structured plan, `orch run --plan-only` | ✅ |
 | 4 | Windows port: develop on Windows; executable resolution, process-tree kill, Git Bash check, worktree git settings, long-path/Defender warnings, locked-file retries; WSL checks removed or Linux-only; suite green on Windows and Linux | ✅ |
-| 5 | Accounts and user config: user-level `config.yaml`, role `account`, `CLAUDE_CONFIG_DIR`/`CODEX_HOME` pass-through, per-account usage ledger, login checks | 🚧 next |
-| 6 | Coder, fix loop, confinement, tiers: edit mode, worktree confinement on Windows, `fast` tier, secrets for tests, ports, protected-path check on changed files, commits | 🚧 |
+| 5 | Accounts and user config: user-level `config.yaml`, role `account`, `CLAUDE_CONFIG_DIR`/`CODEX_HOME` pass-through, per-account usage ledger, login checks | ✅ (Claude accounts; Codex accounts deferred) |
+| 6 | Coder, fix loop, confinement, tiers: edit mode, worktree confinement on Windows, `fast` tier, secrets for tests, ports, protected-path check on changed files, commits | 🚧 next |
 | 7 | Full tier and reviewer loop: `full` tier, GPU lock, review against the instructions file, review loop, `manual` list | 🚧 |
 | 8 | Plan phases and write-back: plan-file format (proposed, then agreed), `--plan --phase`, `orch plan check`, write-back commit | 🚧 |
 | 9 | Decision gate, Telegram, PR: gate, notifier channels, bot commands (except queue), resume, limits, push gate, PR body | 🚧 |

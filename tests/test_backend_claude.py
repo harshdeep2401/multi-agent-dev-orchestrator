@@ -80,7 +80,7 @@ def test_read_only_argv(tmp_path: Path) -> None:
 
 def test_effort_and_resume(tmp_path: Path) -> None:
     argv = ClaudeCodeBackend({}).build_argv(
-        _request(tmp_path, reasoning_effort="high", resume_session_id="abc")
+        _request(tmp_path, effort="high", resume_session_id="abc")
     )
     assert argv[argv.index("--effort") + 1] == "high"
     assert argv[argv.index("--resume") + 1] == "abc"
@@ -244,3 +244,10 @@ def test_run_missing_cli(tmp_path: Path) -> None:
     result = backend.run(_request(tmp_path))
     assert not result.ok
     assert "not found" in (result.error or "")
+
+
+def test_session_limit_message_is_recognised() -> None:
+    # Seen from Claude Code 2.1.346 on a Pro account.
+    assert looks_like_usage_limit(
+        "You've hit your 5-hour limit \u00b7 resets 3:40pm (Asia/Kolkata)"
+    )

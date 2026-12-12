@@ -60,8 +60,10 @@ def test_record_call(tmp_path: Path) -> None:
         prompt="p", model="m", workdir=tmp_path, mode="read_only",
         log_dir=store.logs_dir(state.run_id), label="planner-1", timeout_s=1,
     )  # fmt: skip
-    store.record_call(state, "planner", agent_result(request, cost=0.25), NOW)
-    store.record_call(state, "planner", agent_result(request, ok=False, error="x", cost=None), NOW)
+    store.record_call(state, "planner", agent_result(request, cost=0.25), NOW, account="work")
+    store.record_call(
+        state, "planner", agent_result(request, ok=False, error="x", cost=None), NOW, account="work"
+    )
 
     loaded = store.load(state.run_id)
     assert loaded.agent_calls == 2

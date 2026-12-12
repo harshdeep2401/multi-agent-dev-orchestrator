@@ -8,6 +8,7 @@ commands) unless a caller passes them on deliberately.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,7 +61,9 @@ def child_environ(
     Used for every subprocess orch starts, so API keys (which would switch the CLIs from
     the subscription to API billing) and notification secrets never reach them.
     """
-    dropped = set(remove)
-    env = {k: v for k, v in (os.environ if base is None else base).items() if k not in dropped}
+    fold = str.upper if sys.platform == "win32" else str  # Windows ignores case in names
+    dropped = {fold(name) for name in remove}
+    source = os.environ if base is None else base
+    env = {k: v for k, v in source.items() if fold(k) not in dropped}
     env.update(extra or {})
     return env

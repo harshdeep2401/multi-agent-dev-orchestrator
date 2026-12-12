@@ -18,11 +18,10 @@ def _with(base: str, extra: str) -> str:
 def test_full_spec_example_parses(full_config_text: str) -> None:
     cfg = parse_config(full_config_text)
     assert cfg.project_name == "example"
-    assert cfg.models.planner.model == "claude-opus-5-5"
-    assert cfg.models.coder.model == "claude-sonnet-5-5"
-    assert cfg.models.reviewer.backend == "codex"
-    assert cfg.models.reviewer.reasoning_effort == "medium"
-    assert cfg.notifications.method == ["console"]
+    assert cfg.roles.planner.model == "claude-opus-5-5"
+    assert cfg.roles.coder.model == "claude-sonnet-5-5"
+    assert cfg.roles.reviewer.backend == "codex"
+    assert cfg.roles.reviewer.effort == "medium"
     assert cfg.backends_in_use() == ["claude_code", "codex"]
 
 
@@ -30,14 +29,14 @@ def test_minimal_config_gets_defaults(minimal_config_text: str) -> None:
     cfg = parse_config(minimal_config_text)
     assert cfg.base_branch == "main"
     assert cfg.instructions_file == "AGENTS.md"
-    assert cfg.models.planner.backend == "claude_code"
-    assert cfg.models.planner.model == "claude-opus-5-5"
-    assert cfg.models.planner.reasoning_effort is None  # Claude Code keeps its own default
-    assert cfg.models.coder.backend == "claude_code"
-    assert cfg.models.coder.model == "claude-sonnet-5-5"
-    assert cfg.models.reviewer.backend == "codex"
-    assert cfg.models.reviewer.model == "gpt-6-luna"
-    assert cfg.models.reviewer.reasoning_effort == "medium"
+    assert cfg.roles.planner.backend == "claude_code"
+    assert cfg.roles.planner.model == "claude-opus-5-5"
+    assert cfg.roles.planner.effort is None  # Claude Code keeps its own default
+    assert cfg.roles.coder.backend == "claude_code"
+    assert cfg.roles.coder.model == "claude-sonnet-5-5"
+    assert cfg.roles.reviewer.backend == "codex"
+    assert cfg.roles.reviewer.model == "gpt-6-luna"
+    assert cfg.roles.reviewer.effort == "medium"
     assert cfg.limits.max_fix_attempts_per_step == 3
     assert cfg.limits.max_review_rounds == 2
     assert cfg.limits.max_runtime_minutes == 120
@@ -45,22 +44,6 @@ def test_minimal_config_gets_defaults(minimal_config_text: str) -> None:
     assert cfg.limits.max_total_cost_usd is None
     assert cfg.limits.command_timeout_minutes == 20
     assert cfg.limits.agent_timeout_minutes == 30
-    assert cfg.notifications.method == ["console"]
-    assert cfg.worktree_root is None
-
-
-def test_default_worktree_root_is_a_sibling(minimal_config_text: str, tmp_path: Path) -> None:
-    repo = tmp_path / "myrepo"
-    cfg = parse_config(minimal_config_text)
-    assert cfg.resolve_worktree_root(repo) == tmp_path / "myrepo-orch-worktrees"
-
-
-def test_worktree_root_override(minimal_config_text: str, tmp_path: Path) -> None:
-    repo = tmp_path / "myrepo"
-    relative = parse_config(minimal_config_text + "worktree_root: ../wt\n")
-    assert relative.resolve_worktree_root(repo) == repo / "../wt"
-    absolute = parse_config(minimal_config_text + f"worktree_root: '{tmp_path / 'abs'}'\n")
-    assert absolute.resolve_worktree_root(repo) == tmp_path / "abs"
 
 
 def test_cost_cap_is_optional(minimal_config_text: str) -> None:
@@ -84,33 +67,33 @@ def test_models_are_plug_and_play() -> None:
             """\
             project_name: x
             commands: { test: "make test" }
-            models:
-              planner:  { backend: codex, model: gpt-5.6-terra, reasoning_effort: high }
+            roles:
+              planner:  { backend: codex, model: gpt-5.6-terra, effort: high }
               coder:    { backend: codex, model: some-future-model }
-              reviewer: { backend: claude_code, model: claude-opus-5-5, reasoning_effort: max }
+              reviewer: { backend: claude_code, model: claude-opus-5-5, effort: max }
             """
         )
     )
-    assert cfg.models.planner.backend == "codex"
-    assert cfg.models.planner.model == "gpt-5.6-terra"
-    assert cfg.models.planner.reasoning_effort == "high"
-    assert cfg.models.coder.reasoning_effort == "medium"  # codex default
-    assert cfg.models.reviewer.backend == "claude_code"
-    assert cfg.models.reviewer.reasoning_effort == "max"
+    assert cfg.roles.planner.backend == "codex"
+    assert cfg.roles.planner.model == "gpt-5.6-terra"
+    assert cfg.roles.planner.effort == "high"
+    assert cfg.roles.coder.effort == "medium"  # codex default
+    assert cfg.roles.reviewer.backend == "claude_code"
+    assert cfg.roles.reviewer.effort == "max"
     assert cfg.backends_in_use() == ["codex", "claude_code"]
 
 
 def test_codex_role_defaults_effort_to_medium() -> None:
     cfg = parse_config(
-        "project_name: x\ncommands: {test: t}\nmodels:\n  reviewer: {backend: codex, model: m}\n"
+        "project_name: x\ncommands: {test: t}\nroles:\n  reviewer: {backend: codex, model: m}\n"
     )
-    assert cfg.models.reviewer.reasoning_effort == "medium"
+    assert cfg.roles.reviewer.effort == "medium"
 
 
 def test_single_backend_setup() -> None:
     cfg = parse_config(
         "project_name: x\ncommands: {test: t}\n"
-        "models:\n  reviewer: {backend: claude_code, model: claude-opus-5-5}\n"
+        "roles:\n  reviewer: {backend: claude_code, model: claude-opus-5-5}\n"
     )
     assert cfg.backends_in_use() == ["claude_code"]
 
@@ -118,10 +101,10 @@ def test_single_backend_setup() -> None:
 def test_only_overridden_role_changes() -> None:
     cfg = parse_config(
         "project_name: x\ncommands: {test: t}\n"
-        "models:\n  planner: {backend: claude_code, model: p}\n"
+        "roles:\n  planner: {backend: claude_code, model: p}\n"
     )
-    assert cfg.models.planner.model == "p"
-    assert cfg.models.reviewer.model == "gpt-6-luna"
+    assert cfg.roles.planner.model == "p"
+    assert cfg.roles.reviewer.model == "gpt-6-luna"
 
 
 def test_config_and_instructions_are_always_protected() -> None:
@@ -136,26 +119,6 @@ def test_protected_paths_are_deduplicated(full_config_text: str) -> None:
     paths = parse_config(full_config_text).effective_protected_paths
     assert len(paths) == len(set(paths))
     assert paths[:2] == ["orchestrator.yaml", "AGENTS.md"]
-
-
-def test_notification_method_accepts_list_and_dedupes() -> None:
-    cfg = parse_config(
-        "project_name: x\ncommands: {test: t}\n"
-        "notifications:\n  method: [console, ntfy, telegram, ntfy]\n"
-    )
-    assert cfg.notifications.method == ["console", "ntfy", "telegram"]
-    assert cfg.notifications.required_env_vars() == {
-        "ntfy": ["ORCH_NTFY_URL"],
-        "telegram": ["ORCH_TELEGRAM_BOT_TOKEN", "ORCH_TELEGRAM_CHAT_ID"],
-    }
-
-
-def test_notification_env_var_names_are_configurable() -> None:
-    cfg = parse_config(
-        "project_name: x\ncommands: {test: t}\n"
-        "notifications:\n  method: discord\n  discord: {webhook_url_env: MY_HOOK}\n"
-    )
-    assert cfg.notifications.required_env_vars() == {"discord": ["MY_HOOK"]}
 
 
 def test_config_is_immutable(minimal_config_text: str) -> None:
@@ -226,28 +189,44 @@ def test_zero_retries_is_allowed(minimal_config_text: str) -> None:
 
 
 def test_unknown_backend_is_rejected(minimal_config_text: str) -> None:
-    with pytest.raises(ConfigError, match=r"models\.planner\.backend"):
-        parse_config(minimal_config_text + "models:\n  planner: {backend: acme, model: m}\n")
+    with pytest.raises(ConfigError, match=r"roles\.planner\.backend"):
+        parse_config(minimal_config_text + "roles:\n  planner: {backend: acme, model: m}\n")
 
 
 def test_old_provider_key_is_rejected(minimal_config_text: str) -> None:
-    with pytest.raises(ConfigError, match=r"models\.planner\.provider"):
+    with pytest.raises(ConfigError, match=r"roles\.planner\.provider"):
         parse_config(
             minimal_config_text
-            + "models:\n  planner: {backend: codex, provider: openai, model: m}\n"
+            + "roles:\n  planner: {backend: codex, provider: openai, model: m}\n"
         )
+
+
+@pytest.mark.parametrize(
+    ("extra", "hint"),
+    [
+        ("models: {planner: {backend: codex, model: m}}", "renamed to `roles`"),
+        ("roles: {planner: {backend: codex, model: m, reasoning_effort: low}}", "`effort`"),
+        ("worktree_root: ../wt", "worktrees_root"),
+        ("notifications: {method: console}", "user config.yaml"),
+    ],
+)
+def test_moved_keys_say_where_they_went(minimal_config_text: str, extra: str, hint: str) -> None:
+    with pytest.raises(ConfigError, match=hint):
+        parse_config(minimal_config_text + extra + "\n")
+
+
+def test_role_account_is_optional(minimal_config_text: str) -> None:
+    cfg = parse_config(
+        minimal_config_text
+        + "roles: {planner: {backend: claude_code, model: opus, account: claude-work}}\n"
+    )
+    assert cfg.roles.planner.account == "claude-work"
+    assert cfg.roles.coder.account is None
 
 
 def test_empty_model_id_is_rejected(minimal_config_text: str) -> None:
-    with pytest.raises(ConfigError, match=r"models\.planner\.model"):
-        parse_config(
-            minimal_config_text + "models:\n  planner: {backend: claude_code, model: ''}\n"
-        )
-
-
-def test_unknown_notification_method(minimal_config_text: str) -> None:
-    with pytest.raises(ConfigError, match=r"notifications\.method"):
-        parse_config(minimal_config_text + "notifications: {method: carrier_pigeon}\n")
+    with pytest.raises(ConfigError, match=r"roles\.planner\.model"):
+        parse_config(minimal_config_text + "roles:\n  planner: {backend: claude_code, model: ''}\n")
 
 
 @pytest.mark.parametrize(

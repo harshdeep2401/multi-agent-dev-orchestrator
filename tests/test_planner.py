@@ -8,6 +8,7 @@ import pytest
 
 from orch.budget import BudgetExceededError
 from orch.config import LimitsConfig, parse_config
+from orch.ledger import UsageLedger
 from orch.plan import PLAN_JSON_SCHEMA
 from orch.repo_context import RepoContext
 from orch.roles.base import AgentCaller, UsageLimitError
@@ -21,7 +22,7 @@ CONFIG = parse_config(
     "project_name: demo\n"
     "commands:\n  lint: ruff check .\n  test: pytest -q\n"
     "protected_paths: ['**/auth/**']\n"
-    "models:\n  planner: {backend: claude_code, model: claude-opus-5-5, reasoning_effort: high}\n"
+    "roles:\n  planner: {backend: claude_code, model: claude-opus-5-5, effort: high}\n"
 )
 CONTEXT = RepoContext(
     files=["src/app.py", "tests/test_app.py"],
@@ -35,12 +36,14 @@ def _planner(tmp_path: Path, backend: FakeBackend, max_calls: int = 40) -> tuple
     state = store.create("add csv", base_branch="main", now=NOW, plan_only=True)
     planner = Planner(
         backend=backend,
-        model=CONFIG.models.planner,
+        role=CONFIG.roles.planner,
         caller=AgentCaller(
             store=store,
             state=state,
             limits=LimitsConfig(max_agent_calls=max_calls),
             clock=lambda: NOW,
+            ledger=UsageLedger(tmp_path / "usage"),
+            account="work",
         ),
         config=CONFIG,
         workdir=tmp_path,
@@ -76,7 +79,7 @@ def test_valid_plan_first_try(tmp_path: Path) -> None:
     [request] = backend.requests
     assert request.mode == "read_only"
     assert request.model == "claude-opus-5-5"
-    assert request.reasoning_effort == "high"
+    assert request.effort == "high"
     assert request.output_schema == PLAN_JSON_SCHEMA
     assert request.label == "planner-1"
     assert request.timeout_s == 60

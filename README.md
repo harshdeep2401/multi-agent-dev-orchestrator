@@ -14,7 +14,7 @@
 How it all fits together: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 Design decisions beyond the spec: [`DECISIONS.md`](DECISIONS.md).
 
-> Status: **milestones 1–4 done.** `orch config check` and `orch run --plan-only` work, on
+> Status: **milestones 1–5 done.** `orch config check` and `orch run --plan-only` work, on
 > Windows natively and on Linux. The full `orch run` (coding, review, PR) arrives in milestones 6–9.
 
 ## Setup (Windows 10/11 native; Linux also works)
@@ -37,6 +37,28 @@ uv tool install --editable .
 
 Do **not** set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`: if present, the CLIs bill the API.
 orch removes them from every agent's environment anyway, and `orch config check` warns.
+
+## Accounts (optional)
+
+To run some repos on another Claude login, give each account its own folder and log in once
+per account:
+
+```powershell
+$env:CLAUDE_CONFIG_DIR = "$HOME\.claude-work"; claude      # then /login, then /exit
+Remove-Item Env:CLAUDE_CONFIG_DIR
+```
+
+Name the accounts in `%APPDATA%\orch\config.yaml` (Linux: `~/.config/orch/config.yaml`):
+
+```yaml
+accounts:
+  claude-personal: { backend: claude_code, config_dir: "~/.claude" }
+  claude-work:     { backend: claude_code, config_dir: "~/.claude-work" }
+```
+
+Then pick one per role in the repo's `orchestrator.yaml`, e.g.
+`planner: { backend: claude_code, model: opus, account: claude-work }`. A role without
+`account` uses the CLI's default login. `orch config check` checks every account's login.
 
 ## Use
 

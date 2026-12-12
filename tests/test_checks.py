@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from orch.checks import (
 from orch.cli import app
 from orch.config import CONFIG_FILENAME
 from orch.env import Env
+from orch.user_config import UserConfig, parse_user_config
 
 from .conftest import git, needs_git
 
@@ -47,6 +49,9 @@ class FakeProbe:
             "ls-files --error-unmatch .env": ProbeResult(1, ""),
         }
         self.calls: list[list[str]] = []
+        # Environment of each `claude auth status`, and answers per CLAUDE_CONFIG_DIR.
+        self.login_envs: list[dict[str, str]] = []
+        self.account_logins: dict[str, ProbeResult] = {}
         self.kind: OsKind = "linux"
         self.environ: dict[str, str] = {}
         self.files: set[str] = set()
@@ -71,9 +76,16 @@ class FakeProbe:
     def defender_exclusions(self) -> list[str] | None:
         return self.exclusions
 
-    def run(self, argv: Sequence[str], cwd: Path) -> ProbeResult:
+    def run(
+        self, argv: Sequence[str], cwd: Path, env: Mapping[str, str] | None = None
+    ) -> ProbeResult:
         self.calls.append(list(argv))
         key = " ".join(argv[1:])
+        if key == "auth status" and argv[0].endswith("claude"):
+            self.login_envs.append(dict(env or {}))
+            folder = (env or {}).get("CLAUDE_CONFIG_DIR")
+            if folder in self.account_logins:
+                return self.account_logins[folder]
         if argv[0].endswith("gh") and key == "auth status":
             return self.responses.get("gh auth status", ProbeResult(0, "Logged in"))
         return self.responses.get(key, ProbeResult(0, ""))
@@ -118,7 +130,7 @@ def test_all_good(repo: Path) -> None:
         assert expected in names, expected
     assert "subscription" in names["claude CLI"].detail
     assert "ChatGPT" in names["codex CLI"].detail
-    assert names["worktrees"].detail.endswith("-orch-worktrees")
+    assert names["worktrees"].detail.endswith(str(Path("orch-worktrees") / repo.name))
 
 
 def test_invalid_config_stops_early(tmp_path: Path) -> None:
@@ -140,7 +152,7 @@ def test_only_backends_in_use_are_checked(tmp_path: Path) -> None:
     _write(
         tmp_path,
         "project_name: x\ncommands: {test: python -m pytest}\n"
-        "models:\n  reviewer: {backend: claude_code, model: m}\n",
+        "roles:\n  reviewer: {backend: claude_code, model: m}\n",
     )
     probe = FakeProbe()
     probe.programs["codex"] = None
@@ -318,17 +330,130 @@ def test_unignored_dotenv_warns(repo: Path) -> None:
     assert names[".env"].status is Status.WARN
 
 
-def test_notification_channel_env_vars(tmp_path: Path) -> None:
-    _write(
-        tmp_path,
-        "project_name: x\ncommands: {test: python -m pytest}\n"
-        "notifications: {method: [console, ntfy, telegram]}\n",
-    )
-    env = Env(environ={"ORCH_NTFY_URL": "https://ntfy.sh/topic-abc"})
-    names = _by_name(run_checks(tmp_path, FakeProbe(), env))
+def test_notification_channel_env_vars(repo: Path) -> None:
+    user = parse_user_config("telegram: {allowed_user_id: 1}\nntfy: {topic_env: MY_TOPIC}\n")
+    env = Env(environ={"MY_TOPIC": "t"}, dotenv={"ORCH_TELEGRAM_TOKEN": "from-repo-dotenv"})
+    names = _by_name(run_checks(repo, FakeProbe(), env, user))
     assert names["notify ntfy"].status is Status.OK
+    # A target repo's .env is not where orch's own secrets come from.
     assert names["notify telegram"].status is Status.FAIL
-    assert "ORCH_TELEGRAM_BOT_TOKEN" in names["notify telegram"].detail
+    assert "ORCH_TELEGRAM_TOKEN" in names["notify telegram"].detail
+
+
+# --------------------------------------------------------------------------- accounts
+
+
+def _login(org: str, folder: Path, method: str = "claude.ai") -> ProbeResult:
+    info = {
+        "loggedIn": True,
+        "authMethod": method,
+        "orgId": org,
+        "email": f"{org}@example.test",
+        "configDirectory": str(folder),
+    }
+    return ProbeResult(0, json.dumps(info))
+
+
+def _two_accounts(tmp_path: Path) -> tuple[UserConfig, Path, Path]:
+    home, work = tmp_path / "claude-home", tmp_path / "claude-work"
+    home.mkdir()
+    work.mkdir()
+    user = UserConfig.model_validate(
+        {
+            "accounts": {
+                "claude-home": {"backend": "claude_code", "config_dir": str(home)},
+                "claude-work": {"backend": "claude_code", "config_dir": str(work)},
+            }
+        }
+    )
+    return user, home, work
+
+
+def _account_repo(repo: Path, account: str = "claude-work") -> Path:
+    return _write(
+        repo,
+        "project_name: x\ncommands: {test: python -m pytest}\nroles:\n"
+        f"  planner: {{backend: claude_code, model: opus, account: {account}}}\n"
+        f"  coder: {{backend: claude_code, model: sonnet, account: {account}}}\n"
+        f"  reviewer: {{backend: claude_code, model: opus, account: {account}}}\n",
+    )
+
+
+def test_each_account_is_checked_in_its_own_config_dir(repo: Path, tmp_path: Path) -> None:
+    user, home, work = _two_accounts(tmp_path)
+    probe = FakeProbe()
+    probe.account_logins = {str(home): _login("a", home), str(work): _login("b", work)}
+    env = Env(environ={"CLAUDE_CONFIG_DIR": "/elsewhere", "ANTHROPIC_AUTH_TOKEN": "tok"})
+    names = _by_name(run_checks(_account_repo(repo), probe, env, user))
+    assert names["account claude-home"].status is Status.OK
+    assert names["account claude-work"].status is Status.OK
+    assert [e["CLAUDE_CONFIG_DIR"] for e in probe.login_envs] == [str(home), str(work)]
+    assert all("ANTHROPIC_AUTH_TOKEN" not in e for e in probe.login_envs)
+    assert "ANTHROPIC_AUTH_TOKEN" in names["API keys"].detail
+    assert "example.test" not in "".join(r.detail for r in names.values())
+
+
+def test_logged_out_account_fails_only_if_used(repo: Path, tmp_path: Path) -> None:
+    user, home, work = _two_accounts(tmp_path)
+    probe = FakeProbe()
+    logged_out = ProbeResult(1, '{"loggedIn": false}')
+    probe.account_logins = {str(home): logged_out, str(work): logged_out}
+    names = _by_name(run_checks(_account_repo(repo), probe, NO_KEYS, user))
+    assert names["account claude-work"].status is Status.FAIL
+    assert "/login" in names["account claude-work"].detail
+    assert names["account claude-home"].status is Status.WARN
+
+
+def test_account_folder_missing(repo: Path, tmp_path: Path) -> None:
+    user, home, work = _two_accounts(tmp_path)
+    work.rmdir()
+    probe = FakeProbe()
+    probe.account_logins = {str(home): _login("a", home)}
+    names = _by_name(run_checks(_account_repo(repo), probe, NO_KEYS, user))
+    assert names["account claude-work"].status is Status.FAIL
+    assert names["roles"].status is Status.FAIL
+    assert not work.exists()  # claude is never started on a folder that isn't there
+
+
+def test_config_dir_not_honoured_fails(repo: Path, tmp_path: Path) -> None:
+    user, home, work = _two_accounts(tmp_path)
+    probe = FakeProbe()
+    probe.account_logins = {str(home): _login("a", home), str(work): _login("a", home)}
+    names = _by_name(run_checks(_account_repo(repo), probe, NO_KEYS, user))
+    assert names["account claude-work"].status is Status.FAIL
+    assert "instead of" in names["account claude-work"].detail
+
+
+def test_two_accounts_with_one_login_warn(repo: Path, tmp_path: Path) -> None:
+    user, home, work = _two_accounts(tmp_path)
+    probe = FakeProbe()
+    probe.account_logins = {str(home): _login("a", home), str(work): _login("a", work)}
+    names = _by_name(run_checks(_account_repo(repo), probe, NO_KEYS, user))
+    assert names["account claude-work"].status is Status.WARN
+    assert "same login as account claude-home" in names["account claude-work"].detail
+
+
+def test_unknown_account_in_repo_config_fails(repo: Path) -> None:
+    names = _by_name(run_checks(_account_repo(repo, "nope"), FakeProbe(), NO_KEYS))
+    assert names["roles"].status is Status.FAIL
+    assert "unknown account 'nope'" in names["roles"].detail
+
+
+def test_invalid_user_config_fails(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = tmp_path / "user.yaml"
+    bad.write_text("acounts: {}\n", encoding="utf-8")
+    monkeypatch.setenv("ORCH_CONFIG", str(bad))
+    names = _by_name(run_checks(repo, FakeProbe(), NO_KEYS))
+    assert names["user config"].status is Status.FAIL
+    assert "acounts" in names["user config"].detail
+
+
+def test_missing_repo_path_warns(repo: Path, tmp_path: Path) -> None:
+    user = UserConfig.model_validate({"repos": {"gone": {"path": str(tmp_path / "gone")}}})
+    names = _by_name(run_checks(repo, FakeProbe(), NO_KEYS, user))
+    assert names["repo gone"].status is Status.WARN
 
 
 def test_find_repo_root_walks_up(tmp_path: Path) -> None:
@@ -397,6 +522,7 @@ def _windows_probe() -> FakeProbe:
         (GIT_EXE, GIT_BASH),
         (r"C:\Program Files\Git\bin\git.exe", GIT_BASH),
         (r"C:\Program Files\Git\mingw64\bin\git.exe", GIT_BASH),
+        (r"C:\Program Files\Git\ucrt64\bin\git.EXE", GIT_BASH),
     ],
 )
 def test_find_git_bash_next_to_git(git_exe: str, bash: str) -> None:
@@ -410,7 +536,7 @@ def test_windows_checks_only_run_on_windows(repo: Path) -> None:
 
 def test_windows_all_good(repo: Path) -> None:
     probe = _windows_probe()
-    probe.exclusions = [str(repo.parent.resolve())]  # the worktrees folder sits next to repo
+    probe.exclusions = [str(Path.home().resolve())]  # default worktrees root is under it
     names = _by_name(run_checks(repo, probe, NO_KEYS))
     assert names["Git Bash"].status is Status.OK
     assert names["Git Bash"].detail == GIT_BASH

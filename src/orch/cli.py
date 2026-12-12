@@ -19,7 +19,7 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
-config_app = typer.Typer(help="Inspect and validate orchestrator.yaml.", no_args_is_help=True)
+config_app = typer.Typer(help="Inspect and validate the config files.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 
 RepoOption = Annotated[
@@ -94,7 +94,11 @@ def run(
         typer.echo("The task is empty.", err=True)
         raise typer.Exit(code=1)
 
-    outcome = run_plan_only(root, task, echo=typer.echo, config=config)
+    try:
+        outcome = run_plan_only(root, task, echo=typer.echo, config=config)
+    except ConfigError as exc:  # user config or account problem; nothing was started
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
     run_dir = RunStore(root).run_dir(outcome.state.run_id)
     if outcome.plan is None:
         typer.echo(f"orch: planning failed: {outcome.error}", err=True)
@@ -132,7 +136,7 @@ def status(
 
 @config_app.command("check")
 def config_check(repo: RepoOption = Path(".")) -> None:
-    """Validate orchestrator.yaml and check that commands, API keys and CLIs exist."""
+    """Validate both config files and check commands, CLIs and account logins."""
     root = find_repo_root(repo)
     results = run_checks(root)
     width = max(len(r.name) for r in results)

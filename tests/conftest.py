@@ -15,10 +15,10 @@ FULL_CONFIG = textwrap.dedent(
     base_branch: main
     instructions_file: AGENTS.md
 
-    models:
+    roles:
       planner:  { backend: claude_code, model: claude-opus-5-5 }
       coder:    { backend: claude_code, model: claude-sonnet-5-5 }
-      reviewer: { backend: codex,       model: gpt-6-luna, reasoning_effort: medium }
+      reviewer: { backend: codex,       model: gpt-6-luna, effort: medium }
 
     commands:
       install: "npm ci"
@@ -37,9 +37,6 @@ FULL_CONFIG = textwrap.dedent(
       - ".github/workflows/**"
       - "orchestrator.yaml"
       - "AGENTS.md"
-
-    notifications:
-      method: console
     """
 )
 
@@ -52,6 +49,18 @@ MINIMAL_CONFIG = textwrap.dedent(
 )
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+
+@pytest.fixture(autouse=True)
+def isolated_user_dirs(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """No test reads your real user config or writes to your real usage ledger."""
+    home = tmp_path_factory.mktemp("user-dirs")
+    for variable in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(variable, str(home / variable))
+    monkeypatch.delenv("ORCH_CONFIG", raising=False)
+    return home
 
 
 @pytest.fixture

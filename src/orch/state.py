@@ -139,7 +139,9 @@ class RunStore:
         state.history.append(HistoryEntry(at=now, phase=phase, note=note))
         self.save(state)
 
-    def record_call(self, state: RunState, role: str, result: AgentResult, now: datetime) -> None:
+    def record_call(
+        self, state: RunState, role: str, result: AgentResult, now: datetime, *, account: str
+    ) -> None:
         """Count an agent call against the run and append it to calls.jsonl + cost.json."""
         state.agent_calls += 1
         state.input_tokens += result.usage.input_tokens
@@ -149,6 +151,7 @@ class RunStore:
         entry = {
             "at": now.isoformat(),
             "role": role,
+            "account": account,
             "backend": result.backend,
             "model": result.model,
             "ok": result.ok,

@@ -8,14 +8,16 @@ import platform
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PureWindowsPath
 from typing import Literal, Protocol
 
+from orch.accounts import Account, agent_environ, default_account, resolve_accounts
 from orch.config import (
     API_KEY_ENV_VARS,
+    AUTH_OVERRIDE_ENV_VARS,
     BACKEND_CLI,
     CONFIG_FILENAME,
     ConfigError,
@@ -23,6 +25,7 @@ from orch.config import (
     load_config,
 )
 from orch.env import DOTENV_FILENAME, Env
+from orch.user_config import UserConfig, load_user_config, user_config_path
 
 PROBE_TIMEOUT_S = 30
 
@@ -56,7 +59,9 @@ class Probe(Protocol):
 
     def which(self, program: str) -> str | None: ...
 
-    def run(self, argv: Sequence[str], cwd: Path) -> ProbeResult: ...
+    def run(
+        self, argv: Sequence[str], cwd: Path, env: Mapping[str, str] | None = None
+    ) -> ProbeResult: ...
 
     def os_kind(self) -> OsKind: ...
 
@@ -124,11 +129,14 @@ class SystemProbe:
             return None
         return [line.strip() for line in result.output.splitlines() if line.strip()]
 
-    def run(self, argv: Sequence[str], cwd: Path) -> ProbeResult:
+    def run(
+        self, argv: Sequence[str], cwd: Path, env: Mapping[str, str] | None = None
+    ) -> ProbeResult:
         try:
             proc = subprocess.run(
                 list(argv),
                 cwd=cwd,
+                env=None if env is None else dict(env),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -152,7 +160,10 @@ def find_repo_root(start: Path) -> Path:
 
 
 def run_checks(
-    repo_root: Path, probe: Probe | None = None, env: Env | None = None
+    repo_root: Path,
+    probe: Probe | None = None,
+    env: Env | None = None,
+    user: UserConfig | None = None,
 ) -> list[CheckResult]:
     probe = probe or SystemProbe()
     env = env or Env.load(repo_root)
@@ -166,19 +177,29 @@ def run_checks(
     results.append(
         CheckResult(Status.OK, CONFIG_FILENAME, f"valid (project {config.project_name})")
     )
+    if user is None:
+        path = user_config_path()
+        try:
+            user = load_user_config(path)
+        except ConfigError as exc:
+            results.append(CheckResult(Status.FAIL, "user config", str(exc)))
+            return results
+        found = str(path) if path.is_file() else f"none at {path}: using defaults"
+        results.append(CheckResult(Status.OK, "user config", found))
 
     results += _check_git(repo_root, config, probe)
     results += _check_instructions(repo_root, config)
-    results += _check_backends(repo_root, config, probe)
+    results += _check_backends(repo_root, config, user, probe, env)
+    results += _check_accounts(repo_root, config, user, probe, env)
     results += _check_gh(repo_root, probe)
     results += _check_api_keys_absent(env)
     results += _check_dotenv_hygiene(repo_root, probe)
     results += _check_commands(repo_root, config, probe)
-    results += _check_notifications(config, env)
-    worktree_root = config.resolve_worktree_root(repo_root)
-    results.append(CheckResult(Status.OK, "worktrees", str(worktree_root)))
+    results += _check_notifications(user, env)
+    results += _check_repos(user)
+    results.append(CheckResult(Status.OK, "worktrees", str(user.worktrees_dir(repo_root))))
     if probe.os_kind() == "windows":
-        results += _check_windows(config, probe, worktree_root)
+        results += _check_windows(config, probe, user.worktrees_base())
     return results
 
 
@@ -241,7 +262,10 @@ def _check_instructions(repo_root: Path, config: OrchestratorConfig) -> list[Che
     ]
 
 
-def _check_backends(repo_root: Path, config: OrchestratorConfig, probe: Probe) -> list[CheckResult]:
+def _check_backends(
+    repo_root: Path, config: OrchestratorConfig, user: UserConfig, probe: Probe, env: Env
+) -> list[CheckResult]:
+    """Each CLI in use exists and runs; its default login is checked if a role relies on it."""
     out: list[CheckResult] = []
     for backend in config.backends_in_use():
         cli = BACKEND_CLI[backend]
@@ -265,11 +289,91 @@ def _check_backends(repo_root: Path, config: OrchestratorConfig, probe: Probe) -
             out.append(CheckResult(Status.FAIL, label, f"`{path} --version` failed"))
             continue
         ver = version.output.splitlines()[0] if version.output else "?"
+        if all(role.account for _, role in config.roles.items() if role.backend == backend):
+            out.append(CheckResult(Status.OK, label, f"{ver} (logins: see accounts)"))
+            continue
+        # Probe with the environment an agent would get, so we report the login it will use.
+        child = agent_environ(user, default_account(backend), base=env.environ)
         if backend == "claude_code":
-            out.append(_claude_login(probe.run([path, "auth", "status"], repo_root), label, ver))
+            status = probe.run([path, "auth", "status"], repo_root, child)
+            out.append(_claude_login(status, label, ver))
         else:
-            out.append(_codex_login(probe.run([path, "login", "status"], repo_root), label, ver))
+            status = probe.run([path, "login", "status"], repo_root, child)
+            out.append(_codex_login(status, label, ver))
     return out
+
+
+def _check_accounts(
+    repo_root: Path, config: OrchestratorConfig, user: UserConfig, probe: Probe, env: Env
+) -> list[CheckResult]:
+    """Every account in the user config is logged in. Unused broken ones only warn."""
+    out: list[CheckResult] = []
+    try:
+        resolve_accounts(config, user)
+    except ConfigError as exc:
+        out.append(CheckResult(Status.FAIL, "roles", str(exc)))
+    used = {role.account for _, role in config.roles.items()}
+    claude = probe.which(BACKEND_CLI["claude_code"])
+    logins: dict[tuple[str, str], str] = {}
+    for name, account in user.accounts.items():
+        label = f"account {name}"
+        if account.backend != "claude_code":
+            detail = f"{account.backend} accounts aren't supported yet; not checked"
+            out.append(CheckResult(Status.WARN, label, detail))
+            continue
+        if claude is None:
+            result = CheckResult(Status.FAIL, label, "claude not found on PATH")
+        elif not Path(account.config_dir).is_dir():
+            result = CheckResult(
+                Status.FAIL,
+                label,
+                f"{account.config_dir} does not exist: {_login_hint(account.config_dir)}",
+            )
+        else:
+            child = agent_environ(
+                user, Account(name, account.backend, account.config_dir), base=env.environ
+            )
+            status = probe.run([claude, "auth", "status"], repo_root, child)
+            result = _account_login(status, label, account.config_dir, logins, name)
+        if result.status is Status.FAIL and name not in used:
+            result = CheckResult(Status.WARN, label, f"{result.detail} (not used by this repo)")
+        out.append(result)
+    return out
+
+
+def _login_hint(config_dir: str) -> str:
+    return f"set CLAUDE_CONFIG_DIR={config_dir}, run `claude`, then /login (see the README)"
+
+
+def _same_folder(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def _account_login(
+    status: ProbeResult,
+    label: str,
+    config_dir: str,
+    logins: dict[tuple[str, str], str],
+    name: str,
+) -> CheckResult:
+    info = _auth_info(status)
+    if not info.get("loggedIn"):
+        return CheckResult(Status.FAIL, label, f"not logged in: {_login_hint(config_dir)}")
+    reported = info.get("configDirectory")
+    if reported and not _same_folder(str(reported), config_dir):
+        return CheckResult(
+            Status.FAIL, label, f"claude used {reported} instead of {config_dir}: check the path"
+        )
+    result = _claude_login(status, label, config_dir)
+    # Two folders holding one login would be counted as two accounts. Never print the identity.
+    identity = (str(info.get("orgId", "")), str(info.get("email", "")))
+    if any(identity):
+        other = logins.setdefault(identity, name)
+        if other != name:
+            return CheckResult(
+                Status.WARN, label, f"same login as account {other}: usage limits are shared"
+            )
+    return result
 
 
 def _is_windows_binary_in_wsl(path: str) -> bool:
@@ -288,6 +392,10 @@ def _check_windows(
     return out
 
 
+# Folders inside a Git for Windows install that have their own bin/git.exe.
+_GIT_ARCH_DIRS = ("mingw64", "ucrt64", "clangarm64")
+
+
 def find_git_bash(git_path: str) -> str:
     """Git Bash that belongs to ``git_path``: ``<Git>/bin/bash.exe`` for ``<Git>/cmd/git.exe``.
 
@@ -295,8 +403,8 @@ def find_git_bash(git_path: str) -> str:
     """
     exe = PureWindowsPath(git_path)
     root = exe.parent.parent
-    if exe.parent.name.lower() == "bin" and exe.parent.parent.name.lower() == "mingw64":
-        root = exe.parent.parent.parent
+    if exe.parent.name.lower() == "bin" and root.name.lower() in _GIT_ARCH_DIRS:
+        root = root.parent
     return str(root / "bin" / "bash.exe")
 
 
@@ -355,12 +463,18 @@ def _is_within(path: str, folder: str) -> bool:
     return p == f or f in p.parents
 
 
-def _claude_login(result: ProbeResult, label: str, version: str) -> CheckResult:
+def _auth_info(result: ProbeResult) -> dict[str, object]:
+    """The JSON of ``claude auth status``; empty if it isn't JSON."""
     try:
         info = json.loads(result.output)
     except json.JSONDecodeError:
-        info = {}
-    if not isinstance(info, dict) or not info.get("loggedIn"):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def _claude_login(result: ProbeResult, label: str, version: str) -> CheckResult:
+    info = _auth_info(result)
+    if not info.get("loggedIn"):
         return CheckResult(
             Status.FAIL, label, f"{version}: not logged in (run `claude`, then /login)"
         )
@@ -392,8 +506,9 @@ def _check_gh(repo_root: Path, probe: Probe) -> list[CheckResult]:
 
 
 def _check_api_keys_absent(env: Env) -> list[CheckResult]:
-    """API keys make the CLIs bill the API. orch strips them from agents; say so."""
-    found = [f"{var} (in {env.source(var)})" for var in API_KEY_ENV_VARS if env.source(var)]
+    """API keys and other overrides replace the subscription. orch strips them; say so."""
+    names = (*API_KEY_ENV_VARS, *AUTH_OVERRIDE_ENV_VARS)
+    found = [f"{var} (in {env.source(var)})" for var in names if env.source(var)]
     if not found:
         return [CheckResult(Status.OK, "API keys", "none set: agents use your subscriptions")]
     return [
@@ -437,14 +552,26 @@ def _check_commands(repo_root: Path, config: OrchestratorConfig, probe: Probe) -
     return out
 
 
-def _check_notifications(config: OrchestratorConfig, env: Env) -> list[CheckResult]:
-    out: list[CheckResult] = []
-    needed = config.notifications.required_env_vars()
-    for method in config.notifications.method:
-        missing = [v for v in needed.get(method, []) if env.get(v) is None]
-        label = f"notify {method}"
-        if missing:
-            out.append(CheckResult(Status.FAIL, label, f"set {', '.join(missing)}"))
-        else:
+def _check_notifications(user: UserConfig, env: Env) -> list[CheckResult]:
+    """Configured channels have their secret in the environment (never a repo's .env)."""
+    wanted: dict[str, str] = {}
+    if user.telegram:
+        wanted["telegram"] = user.telegram.token_env
+    if user.ntfy:
+        wanted["ntfy"] = user.ntfy.topic_env
+    out = [CheckResult(Status.OK, "notify console", "always on")]
+    for channel, variable in wanted.items():
+        label = f"notify {channel}"
+        if env.environ.get(variable):
             out.append(CheckResult(Status.OK, label, "configured"))
+        else:
+            out.append(CheckResult(Status.FAIL, label, f"set {variable}"))
     return out
+
+
+def _check_repos(user: UserConfig) -> list[CheckResult]:
+    return [
+        CheckResult(Status.WARN, f"repo {name}", f"{entry.path} is not a git repository")
+        for name, entry in user.repos.items()
+        if not (Path(entry.path) / ".git").exists()
+    ]

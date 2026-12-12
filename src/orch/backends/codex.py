@@ -54,8 +54,8 @@ class CodexBackend:
             "-o",
             str(last_path),
         ]
-        if request.reasoning_effort:
-            argv += ["-c", f"model_reasoning_effort={request.reasoning_effort}"]
+        if request.effort:
+            argv += ["-c", f"model_reasoning_effort={request.effort}"]
         if request.output_schema is not None:
             argv += ["--output-schema", str(schema_path)]
         argv.append("-")  # read the prompt from stdin

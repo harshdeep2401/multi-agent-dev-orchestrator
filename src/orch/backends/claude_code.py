@@ -51,8 +51,8 @@ class ClaudeCodeBackend:
             "user",
             "--strict-mcp-config",
         ]
-        if request.reasoning_effort:
-            argv += ["--effort", request.reasoning_effort]
+        if request.effort:
+            argv += ["--effort", request.effort]
         if request.mode == "read_only":
             argv += ["--tools", READ_ONLY_TOOLS, "--permission-mode", "dontAsk"]
         else:
