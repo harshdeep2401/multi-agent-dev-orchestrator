@@ -81,15 +81,14 @@ model call is faked), `scripts/check.py`.
 
 ## State (as of 2026-12-12)
 
-- Done: milestones 1–4 (committed) and milestone 5, accounts and user config (awaiting review,
-  not committed). Checks green: Windows 344 passed / 0 skipped, Linux 342 passed / 2 skipped.
-  Real runs on Windows with the `claude-work` account succeeded and paused correctly on its
-  usage limit.
+- Done: milestones 1–5, committed and pushed to GitHub (public; history was cleaned of private
+  details before the first push). CI is green on Linux (3.11, 3.13), macOS and Windows.
+- Public repo: keep personal details and private project names out of files and commits. This
+  clone commits with the GitHub no-reply address.
 - **Claude Code only for now** (#49): new work targets `claude_code`; the Codex backend stays as
   built but is not ported or extended until I bring it back into scope.
 - WSL cleaned on 2026-12-12 (tools, logins, repo copies). Only the apt `gh` package is left: it
   needs the sudo password.
-- CI has never run yet: nothing has been pushed to GitHub.
 - Next: milestone 6: coder, fix loop, confinement, tiers.
 
 ## Definition of done for a milestone
