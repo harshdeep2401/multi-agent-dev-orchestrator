@@ -377,8 +377,9 @@ def record_phase_done(
     phase_id: str,
     handoff: Sequence[str],
     decisions: Sequence[tuple[str, str, str]] = (),
+    status: str = "done",
 ) -> str:
-    """The plan with ``phase_id`` marked done, ``decisions`` added and the handoff replaced.
+    """The plan with ``phase_id`` marked ``status``, ``decisions`` added and the handoff replaced.
 
     Raises PlanFileError if the plan doesn't parse, before or after.
     """
@@ -393,7 +394,7 @@ def record_phase_done(
     for index, line in _table_lines(lines, span("Progress"))[2:]:
         cells = _cells(line)
         if cells and cells[0].strip() == phase_id:
-            cells[2] = " done "
+            cells[2] = f" {status} "
             lines[index] = f"|{'|'.join(cells)}|{cr}"
 
     if decisions:

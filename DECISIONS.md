@@ -157,3 +157,28 @@ Checked against Claude Code 2.1.346 with real calls in throwaway folders.
 105. **`plan new` answers in a JSON schema and orch renders the file** with IDs `P1`…, so every draft passes `plan check`. It is written uncommitted into your checkout (the one thing orch writes there besides `.orch/`) and never overwrites. `plans.dir` (spec §4.2) is now in the config.
 106. **`docs/private/` is denied to every agent** (Read and Edit), left out of the file list, and refused as `--doc` or in **Docs**. Verified with Claude Code 2.1.346: `Read`, a targeted `Grep`, and a repo-wide `Grep` and `Glob` did not reveal the file.
 107. **Documents are embedded up to 20,000 characters each and 60,000 together;** bigger and binary files are named for the agent to read. A folder means all its files.
+
+## Before milestone 9 (2026-12-12)
+
+108. **One private Telegram chat for all projects** (user's decision), with room for topics later. Every message names the run, repo and phase or task; a button answers only its own question, and a typed answer must be a reply to it. So that topics (e.g. one per repo, in a group) can be added without touching the loop, the notifier is given each message's repo and run, and only the Telegram channel decides where it goes.
+109. **Remote access to the PC is for later** (user's decision): getting the MVP running comes first. It is listed under Later in the spec (§15) and `ARCHITECTURE.md`, and is not part of `orch` itself.
+
+## Milestone 9: decision gate, Telegram, resume, push and PR (2026-12-12)
+
+Checked against the Telegram Bot API and ntfy docs, `gh` 2.106.1 and the real bot.
+
+110. **The run's own process waits at the gate,** for the terminal and Telegram at once; the first answer wins and nothing times out. With neither (no terminal, no Telegram) it stops in `waiting_decision`, and `orch resume` asks again with the same question id, so an old button still counts.
+111. **One Telegram poller per user.** `getUpdates` allows one caller, so processes share a lock and an inbox folder; whoever polls files each answer under its question's id. Offsets are saved before acting, so a command runs at most once.
+112. **`orch bot` answers commands until `orch serve` exists** (milestone 10); a run waiting at a question answers them too. `/task` and `/phase` queue work, so they come with the queue. Commands older than 15 minutes are ignored: a `/push` from hours ago must not act now.
+113. **Telegram and ntfy use the standard library** (`urllib`), so no new dependency. ntfy messages are published as JSON, which allows any title.
+114. **A new answer at the plan gate means a new plan** (one more planner call): the old plan was made without it. Answers are added to the task for every later role.
+115. **"Allow" for a protected path covers the named files for that run only.** `orchestrator.yaml`, the instructions file and the run's plan can never be allowed (spec §13).
+116. **Retries used up: try again (a typed reply is a hint to the coder), skip, or stop.** Skipping discards the unit's uncommitted changes and keeps a copy in the run's logs. "Stop" at any gate marks the run `cancelled`; it can still be resumed.
+117. **After the last review round: one more round, accept, or stop.** A reviewer question you already answered is not asked again and doesn't force another review.
+118. **A phase with a skipped step or a skipped full-tier fix is written back as `in progress`** (extends #97, which covers finished phases). Accepted review issues leave it `done`, and the handoff lists them.
+119. **At a limit the recommendation is to stop;** "allow more" adds the configured amount again. Time spent waiting for you, or with no process running, doesn't count against `max_runtime_minutes`.
+120. **A resumed run keeps the task and phase it started with** (`brief.json`), even if the plan changed on the base branch since. Its worktree is from that commit; the difference surfaces in the PR.
+121. **Push:** `push: ask` (default) or `auto` in `orchestrator.yaml`. "Not now", nobody to ask, no `origin` remote or a failed push leave the run `ready_not_pushed`. Once you said yes and the branch is pushed, retrying the PR doesn't ask again.
+122. **PR checks show test counts** read from the runner's last "N passed" or "Ran N tests" line, only numbers, not log text.
+123. **Cancel stops a working run before its next agent call or test;** a session already running finishes first.
+124. **Not in this milestone:** asking for a missing test secret through the gate (spec §6.4) is still a config error before the run starts, and usage-limit auto-resume and account fallback are milestone 10. Both need the service.

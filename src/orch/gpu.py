@@ -32,7 +32,7 @@ def gpu_lock(
             lock.acquire(timeout=timeout_s)
         except Timeout:
             raise BudgetExceededError(
-                "max_runtime_minutes reached while waiting for the GPU lock"
+                "max_runtime_minutes reached while waiting for the GPU lock", "runtime"
             ) from None
     try:
         yield

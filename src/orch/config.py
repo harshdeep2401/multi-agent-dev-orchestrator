@@ -218,6 +218,8 @@ class OrchestratorConfig(StrictModel):
     # Each run gets its own free port for every name, set for test commands.
     ports_for_tests: list[NonEmptyStr] = Field(default_factory=list)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    # Push the finished branch and open a PR: after your yes, or without asking.
+    push: Literal["ask", "auto"] = "ask"
     protected_paths: list[NonEmptyStr] = Field(default_factory=list)
 
     @field_validator("secrets_for_tests", "ports_for_tests")

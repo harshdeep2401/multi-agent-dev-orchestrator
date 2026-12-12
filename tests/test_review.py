@@ -78,7 +78,7 @@ def test_reviewer_sees_the_change_read_only(repo: Path) -> None:
     assert "fast-1: passed" in request.prompt
     assert "Try it on a phone" in request.prompt
     state = RunStore(repo).load(outcome.state.run_id)
-    assert (state.phase, state.verdict, state.review_rounds) == ("done", "approve", 1)
+    assert (state.phase, state.verdict, state.review_rounds) == ("ready_not_pushed", "approve", 1)
     assert "reviewing" in [h.phase for h in state.history]
     assert any("review: approve" in line for line in lines)
 

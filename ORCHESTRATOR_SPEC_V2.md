@@ -380,6 +380,9 @@ At the end of each milestone: run the full check suite, update `ARCHITECTURE.md`
 - Context handoff note when a session's tokens pass a threshold.
 - Live view of the coder and reviewer logs.
 - More notification channels (Discord, webhook).
+- One Telegram topic per project (one chat until then).
+- Remote access to the PC, outside `orch`: Tailscale, OpenSSH, AnyDesk unattended, power and
+  reboot settings, as a setup guide.
 - Step-level parallelism: not planned.
 
 ---

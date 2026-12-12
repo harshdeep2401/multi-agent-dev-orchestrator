@@ -13,10 +13,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, Field
 
 from orch.backends.base import AgentResult
 from orch.git_ops import slugify
+from orch.questions import Decision, Question
 
 RUNS_DIR = Path(".orch") / "runs"
 NOTIONAL_NOTE = "Notional cost reported by the CLIs; subscriptions are not billed per call."
@@ -30,14 +32,36 @@ Phase = Literal[
     "reviewing",
     "writing_back",
     "waiting_decision",
+    "waiting_push",
     "paused_usage_limit",
+    "ready_not_pushed",
+    "cancelled",
     "failed",
     "done",
 ]
 
+# A run in one of these is being worked on; if no process holds its lock, it was interrupted.
+ACTIVE_PHASES: tuple[Phase, ...] = (
+    "created",
+    "planning",
+    "planned",
+    "coding",
+    "testing",
+    "reviewing",
+    "writing_back",
+)
+
 
 class StateError(Exception):
     """A run's state is missing or unreadable."""
+
+
+class RunCancelled(Exception):
+    """You cancelled the run."""
+
+
+class RunBusyError(StateError):
+    """Another process is working on the run."""
 
 
 class HistoryEntry(BaseModel):
@@ -58,13 +82,16 @@ class WorkState(BaseModel):
 class StepState(WorkState):
     id: int
     title: str
-    status: Literal["pending", "running", "done"] = "pending"
+    status: Literal["pending", "running", "done", "skipped"] = "pending"
 
 
 class FixState(WorkState):
     """A fix after all steps: for the full tier or for a review round."""
 
     name: str
+    status: Literal["running", "done", "skipped"] = "running"
+    # What it has to fix (masked), so an interrupted fix can be continued.
+    problem: str = ""
 
 
 class RunState(BaseModel):
@@ -98,6 +125,27 @@ class RunState(BaseModel):
     # Ports assigned to this run for test commands: variable name -> port.
     ports: dict[str, int] = Field(default_factory=dict)
     history: list[HistoryEntry] = Field(default_factory=list)
+    # ---- where a resumed run picks up
+    base_sha: str | None = None
+    plan_approved: bool = False
+    plan_round: int = 0
+    full_done: bool = False
+    review_done: bool = False
+    writeback_done: bool = False
+    # The question waiting for you, if any.
+    pending: Question | None = None
+    decisions: list[Decision] = Field(default_factory=list)
+    # Protected paths you allowed this run to change.
+    allowed_paths: list[str] = Field(default_factory=list)
+    # ---- limits you raised, and time that doesn't count against max_runtime_minutes
+    extra_agent_calls: int = 0
+    extra_runtime_minutes: int = 0
+    extra_cost_usd: float = 0.0
+    extra_review_rounds: int = 0
+    idle_s: float = 0.0
+    # ---- publishing
+    pushed: bool = False
+    pr_url: str | None = None
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -124,6 +172,7 @@ class RunStore:
     """All runs of one target repo."""
 
     def __init__(self, repo_root: Path) -> None:
+        self.repo_root = repo_root
         self.root = repo_root / RUNS_DIR
 
     def run_dir(self, run_id: str) -> Path:
@@ -165,6 +214,33 @@ class RunStore:
             raise StateError(f"no run {run_id!r} in {self.root}") from None
         except ValueError as exc:
             raise StateError(f"{path} is unreadable: {exc}") from exc
+
+    def lock(self, run_id: str) -> FileLock:
+        """Held by the one process working on the run. Raises RunBusyError if it is taken."""
+        lock = FileLock(self.run_dir(run_id) / "run.lock")
+        try:
+            lock.acquire(timeout=0)
+        except Timeout:
+            raise RunBusyError(f"run {run_id} is being worked on by another process") from None
+        return lock
+
+    def is_busy(self, run_id: str) -> bool:
+        try:
+            self.lock(run_id).release()
+        except RunBusyError:
+            return True
+        return False
+
+    def request_cancel(self, run_id: str) -> None:
+        """Ask the process working on the run to stop before its next call or test."""
+        self.path(run_id, "cancel").write_text("", encoding="utf-8")
+
+    def check_cancelled(self, run_id: str) -> None:
+        if self.path(run_id, "cancel").exists():
+            raise RunCancelled("you cancelled this run")
+
+    def clear_cancel(self, run_id: str) -> None:
+        self.path(run_id, "cancel").unlink(missing_ok=True)
 
     def list_ids(self) -> list[str]:
         if not self.root.is_dir():

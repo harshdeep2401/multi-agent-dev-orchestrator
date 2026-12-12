@@ -70,7 +70,7 @@ model call is faked), `scripts/check.py`.
   `.gitattributes`; both clones also set `core.autocrlf=false` locally.
 - `bash` on PATH is `System32\bash.exe` (it starts WSL), not Git Bash.
 - Defender exclusions can only be read as admin, so `config check` warns about them.
-- Full check suite: ~4.5 min on Windows (run it in the background). Linux and macOS are checked only by CI (WSL was cleaned on
+- Full check suite: ~6.5 min on Windows (run it in the background). Linux and macOS are checked only by CI (WSL was cleaned on
   2026-12-12).
 
 ## Product decisions already made (don't re-ask)
@@ -95,7 +95,8 @@ model call is faked), `scripts/check.py`.
 - WSL cleaned on 2026-12-12 (tools, logins, repo copies). Only the apt `gh` package is left: it
   needs the sudo password.
 - Done: milestone 8 (plan phases, write-back, `orch plan new` / `check`), pushed.
-- Next: milestone 9: decision gate, Telegram, resume, push gate, PR. Start from `HANDOFF.md`.
+- Done: milestone 9 (decision gate, Telegram, ntfy, resume, cancel, push gate, PR).
+- Next: milestone 10: `orch serve`, queue, concurrency. Start from `HANDOFF.md`.
 
 ## Definition of done for a milestone
 

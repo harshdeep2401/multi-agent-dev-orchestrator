@@ -121,7 +121,7 @@ You do not change code. Review it against the task, the plan and the project rul
 {plan}
 
 # Test results
-The pipeline ran these itself; all of them passed.
+The pipeline ran these itself; {outcome}.
 <test_results>
 {checks}
 </test_results>
@@ -207,6 +207,11 @@ def _masked(value: Any, secrets: tuple[str, ...]) -> Any:
     return value
 
 
+def _outcome(checks: Mapping[str, str]) -> str:
+    failed = any(": failed (exit" in s or ": timed out in" in s for s in checks.values())
+    return "some failed and the user chose to go on" if failed else "all of them passed"
+
+
 def render_checks(checks: Mapping[str, str]) -> str:
     return "\n".join(f"{tier} tier:\n{summary}" for tier, summary in checks.items())
 
@@ -229,6 +234,7 @@ class Reviewer:
             task=task.strip(),
             plan=render_markdown(plan),
             checks=escape_untrusted(render_checks(checks)),
+            outcome=_outcome(checks),
             manual=manual,
             rules=rules,
             diff=escape_untrusted(fit_diff(diff)),

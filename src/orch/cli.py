@@ -2,20 +2,35 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Annotated, NoReturn
 
 import typer
 
-from orch import __version__
+from orch import __version__, status
+from orch.bot import Commands
 from orch.brief import find_documents, repo_path
 from orch.checks import Status, find_repo_root, has_failures, run_checks
 from orch.config import ConfigError, OrchestratorConfig, load_config
+from orch.gate import Gate, make_gate, telegram_root
 from orch.git_ops import Git, GitError
-from orch.loop import RunOutcome, run_plan_draft, run_plan_only, run_task
+from orch.loop import (
+    RunOutcome,
+    cancel_run,
+    push_run,
+    resume_run,
+    run_plan_draft,
+    run_plan_only,
+    run_task,
+)
+from orch.notify import Notifier, make_notifier
+from orch.notify.telegram import Inbox, TelegramError
 from orch.planfile import FINISHED, parse_plan
+from orch.registry import find_run, known_repos
 from orch.roles.reviewer import Review
-from orch.state import RunStore
+from orch.state import RunStore, StateError
+from orch.user_config import UserConfig, load_user_config
 
 app = typer.Typer(
     name="orch",
@@ -39,6 +54,9 @@ RepoOption = Annotated[
         dir_okay=True,
     ),
 ]
+
+# How long one Telegram long poll of `orch bot` lasts.
+BOT_POLL_S = 25
 
 # The run is waiting for you (a decision or a usage limit), as opposed to having failed.
 EXIT_STOPPED = 3
@@ -119,7 +137,7 @@ def run(
 ) -> None:
     """Plan TASK (or one plan phase), then code, test and review it on a new orch/ branch.
 
-    The PR is not built yet: nothing is pushed.
+    Asks you in the terminal (and on Telegram) when it needs you, and before it pushes.
     """
     root = find_repo_root(repo)
     try:
@@ -165,6 +183,19 @@ def run(
     typer.echo(f"orch: full plan: {run_dir / 'plan.md'}")
 
 
+def _channels(user: UserConfig, here: Path) -> tuple[Gate, Notifier]:
+    """Who answers a run's questions and hears its alerts."""
+    notifier = make_notifier(user, typer.echo)
+    return make_gate(typer.echo, notifier, Commands(user, typer.echo, here)), notifier
+
+
+def _interrupted() -> NoReturn:
+    typer.echo(
+        "\norch: interrupted. `orch status` lists runs; `orch resume <run>` goes on.", err=True
+    )
+    raise typer.Exit(code=EXIT_STOPPED)
+
+
 def _full_run(
     root: Path,
     task: str,
@@ -174,6 +205,8 @@ def _full_run(
     docs: list[str],
 ) -> None:
     try:
+        user = load_user_config()
+        gate, notifier = _channels(user, root)
         outcome = run_task(
             root,
             task,
@@ -182,9 +215,18 @@ def _full_run(
             docs=docs,
             echo=typer.echo,
             config=config,
+            user_config=user,
+            asker=gate,
+            notifier=notifier,
         )
-    except (ConfigError, GitError) as exc:  # the repo isn't ready; nothing was started
+    except (ConfigError, GitError, StateError) as exc:  # the repo isn't ready; nothing started
         _fail(exc)
+    except KeyboardInterrupt:
+        _interrupted()
+    _report(root, config, outcome)
+
+
+def _report(root: Path, config: OrchestratorConfig, outcome: RunOutcome) -> None:
     state = outcome.state
     run_dir = RunStore(root).run_dir(state.run_id)
     if not outcome.ok:
@@ -193,6 +235,8 @@ def _full_run(
         if state.worktree:
             typer.echo(f"orch: worktree kept: {state.worktree} ({state.branch})", err=True)
         typer.echo(f"orch: logs in {run_dir}", err=True)
+        if state.phase != "failed":
+            typer.echo(f"orch: to go on: orch resume {state.run_id}", err=True)
         raise typer.Exit(code=1 if state.phase == "failed" else EXIT_STOPPED)
 
     typer.echo(
@@ -205,9 +249,15 @@ def _full_run(
     if outcome.review is None:
         typer.echo("orch: nothing was committed, so there was nothing to review.")
     else:
-        typer.echo(f"orch: review: approved after {_count(state.review_rounds, 'round')}")
+        verdict = "approved" if state.verdict == "approve" else "accepted with open issues"
+        typer.echo(f"orch: review: {verdict} after {_count(state.review_rounds, 'round')}")
         _show_issues(outcome.review)
-    typer.echo("orch: not done: push and PR (not built yet); check the branch yourself.")
+    if state.pr_url:
+        typer.echo(f"orch: PR: {state.pr_url}")
+    elif state.phase == "ready_not_pushed":
+        typer.echo(f"orch: not pushed; when you want the PR: orch push {state.run_id}")
+    for item in outcome.skipped:
+        typer.echo(f"orch: not done (skipped): {item}")
     for item in config.tests.manual:
         typer.echo(f"orch: not done (manual): {item}")
 
@@ -218,17 +268,16 @@ def _show_issues(review: Review, *, err: bool = False) -> None:
 
 
 def _show_what_is_open(outcome: RunOutcome) -> None:
-    """The questions and review issues behind a stopped run."""
-    questions = list(outcome.plan.open_questions) if outcome.plan else []
-    if outcome.review is not None:
-        questions += outcome.review.needs_human_decision
-        if outcome.review.verdict == "request_changes":
-            _show_issues(outcome.review, err=True)
-    for n, question in enumerate(questions, 1):
-        typer.echo(f"  ? {n}. {question.question}", err=True)
-        for option in question.options:
-            typer.echo(f"       - {option}", err=True)
-        typer.echo(f"       recommended: {question.recommendation}", err=True)
+    """The waiting question and the review issues behind a stopped run."""
+    if outcome.review is not None and outcome.review.verdict == "request_changes":
+        _show_issues(outcome.review, err=True)
+    question = outcome.state.pending
+    if question is None:
+        return
+    typer.echo(f"  ? {question.text}", err=True)
+    for option in question.options:
+        typer.echo(f"       - {option.label}", err=True)
+    typer.echo(f"       recommended: {question.options[0].label}", err=True)
 
 
 @plan_app.command("check")
@@ -302,18 +351,125 @@ def plan_new(
     )
 
 
-@app.command()
-def resume(run_id: Annotated[str, typer.Argument(help="Run to continue.")]) -> None:
-    """Continue a run that stopped at a decision gate."""
-    _not_implemented("resume", 9)
+def _find(run_id: str, repo: Path) -> tuple[Path, str]:
+    """A run of this repo or any other that has had one; a unique part of its id is enough."""
+    try:
+        root, state = find_run(run_id, load_user_config(), find_repo_root(repo))
+    except (ConfigError, StateError) as exc:
+        _fail(exc)
+    return root, state.run_id
 
 
 @app.command()
-def status(
-    run_id: Annotated[str | None, typer.Argument(help="Show one run in detail.")] = None,
+def resume(
+    run_id: Annotated[str, typer.Argument(help="Run to continue.")], repo: RepoOption = Path(".")
 ) -> None:
-    """Show runs, their state and cost so far."""
-    _not_implemented("status", 9)
+    """Continue a run that stopped: at a question, a limit, or an interruption."""
+    root, run_id = _find(run_id, repo)
+    try:
+        config = load_config(root)
+        user = load_user_config()
+        gate, notifier = _channels(user, root)
+        outcome = resume_run(
+            root,
+            run_id,
+            echo=typer.echo,
+            user_config=user,
+            asker=gate,
+            notifier=notifier,
+        )
+    except (ConfigError, GitError, StateError) as exc:
+        _fail(exc)
+    except KeyboardInterrupt:
+        _interrupted()
+    _report(root, config, outcome)
+
+
+@app.command("status")
+def show_status(
+    run_id: Annotated[str | None, typer.Argument(help="Show one run in detail.")] = None,
+    repo: RepoOption = Path("."),
+) -> None:
+    """Show runs, their state and usage so far."""
+    if run_id is None:
+        try:
+            lines = status.overview(known_repos(load_user_config(), find_repo_root(repo)))
+        except (ConfigError, StateError) as exc:
+            _fail(exc)
+    else:
+        root, full_id = _find(run_id, repo)
+        lines = status.detail(root, RunStore(root).load(full_id))
+    for line in lines:
+        typer.echo(line)
+
+
+@app.command()
+def push(
+    run_id: Annotated[str, typer.Argument(help="Run to push.")], repo: RepoOption = Path(".")
+) -> None:
+    """Push a finished run's branch and open its PR."""
+    root, run_id = _find(run_id, repo)
+    try:
+        user = load_user_config()
+        result = push_run(
+            root,
+            run_id,
+            echo=typer.echo,
+            user_config=user,
+            notifier=make_notifier(user, typer.echo),
+        )
+    except (ConfigError, GitError, StateError) as exc:
+        _fail(exc)
+    if result.startswith("not pushed"):
+        raise typer.Exit(code=1)  # publishing has already said why
+    typer.echo(f"orch: {result}")
+
+
+@app.command()
+def cancel(
+    run_id: Annotated[str, typer.Argument(help="Run to cancel.")],
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Don't ask to confirm.")] = False,
+    repo: RepoOption = Path("."),
+) -> None:
+    """Cancel a run. Its branch and worktree are kept."""
+    root, run_id = _find(run_id, repo)
+    if not yes:
+        typer.confirm(f"Cancel run {run_id}?", abort=True)
+    try:
+        typer.echo(f"orch: {cancel_run(root, run_id)}")
+    except StateError as exc:
+        _fail(exc)
+
+
+@app.command()
+def bot(repo: RepoOption = Path(".")) -> None:
+    """Answer Telegram commands until you press Ctrl+C."""
+    try:
+        user = load_user_config()
+    except ConfigError as exc:
+        _fail(exc)
+    notifier = make_notifier(user, typer.echo)
+    if notifier.telegram is None:
+        _fail("orch: add `telegram:` to your user config and set its token variable first")
+    inbox = Inbox(
+        telegram_root(),
+        notifier.telegram,
+        notifier.chat_id,
+        typer.echo,
+        secrets=notifier.secrets(),
+    )
+    commands = Commands(user, typer.echo, find_repo_root(repo))
+    typer.echo("orch: listening on Telegram (/help there; Ctrl+C here to stop)")
+    try:
+        while True:
+            try:
+                if not inbox.pump(BOT_POLL_S, commands):
+                    time.sleep(1)  # a waiting run is polling; it answers commands too
+            except TelegramError as exc:
+                typer.echo(f"orch: {exc}", err=True)
+                time.sleep(10)
+    except KeyboardInterrupt:
+        typer.echo("\norch: stopped listening")
 
 
 @config_app.command("check")

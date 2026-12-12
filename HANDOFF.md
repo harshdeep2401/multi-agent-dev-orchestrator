@@ -1,50 +1,52 @@
-# Handoff to milestone 9
+# Handoff to milestone 10
 
-Written 2026-12-12, after milestone 8. Read `CLAUDE.md` first (rules), then this. Replace this file
-with the next handoff when milestone 9 ends.
+Written 2026-12-12, after milestone 9. Read `CLAUDE.md` first (rules), then this. Replace this file
+with the next handoff when milestone 10 ends.
 
 ## Where things stand
 
-- Milestones 1–8 are pushed: confirm the latest CI run is green (`gh run list --limit 1`) before
-  building on it.
-- Works today: `orch config check`, `orch plan new`, `orch plan check`, `orch run` (free text or
-  `--plan --phase`, `--doc`, `--plan-only`). A full run plans, codes, tests, reviews, commits and,
-  for a plan phase, writes the plan file back. Nothing is pushed.
-- A run that needs the user stops in `waiting_decision` (exit code 3). No resume yet.
+- Milestones 1–9 are committed; push state: confirm with `git status` and `gh run list --limit 1`
+  that CI is green on all platforms before building on it. Milestone 9 adds threads, file locks
+  and subprocess fakes that have only run on Windows.
+- Works today: a run asks you (terminal and Telegram), resumes, is cancelled, pushes after your
+  yes and opens a PR. `orch bot` answers `/status`, `/cancel`, `/push`, `/help`.
+- A run waiting for you is a process that stays open. Nothing starts or resumes one by itself.
 
-## Milestone 9 scope (spec §15; details in §8–§10)
+## Milestone 10 scope (spec §15; details in §5.3 and §11)
 
-Decision gate, notifier channels (console, Telegram, ntfy), bot commands except the queue ones,
-`orch resume` / `status`, limits, push gate, PR body.
-
-- **Verify first** (spec §3): `gh` flags and the Telegram Bot API, from the real tool or docs.
-- Telegram needs a bot token and the user's numeric id from the user: ask early.
+`orch serve`, boot start, editable queue (`/task`, `/phase`, `/queue`, `/remove`, `/move` and the
+CLI equivalents), slots per Claude account, one run per repo, usage-limit pause and auto-resume
+(off per task on request, #46), account-fallback prompt.
 
 ## Already there to build on
 
 | Need | Use |
 |---|---|
-| The places a run stops | `loop.run_task` `stop(...)`, `context.StopRun` |
-| Questions with options and a recommendation | `plan.OpenQuestion` (planner and reviewer, #88) |
-| Decision rows in the plan | `planfile.record_phase_done(..., decisions)`; `writeback.write_back` passes none yet |
-| Where a run got to | `state.json`: `phase`, `steps`, `fixes`, `plan_file`, `plan_phase` |
-| Resuming a coder session | `state.steps[].session_id` |
-| Pushing | `Git.push` (guarded, explicit refspec) |
-| PR body data | `state.checks`, `state.verdict`, `review.json`, `config.tests.manual` |
+| Start or continue a run | `loop.run_task`, `loop.resume_run` (both take an `asker` and `notifier`) |
+| Ask and alert | `gate.make_gate`, `notify.make_notifier`; answers are filed by question id |
+| Polling | `notify.telegram.Inbox.pump`; `serve` becomes the process that always polls |
+| Commands | `bot.Commands`: add the queue ones here |
+| One process per run | `RunStore.lock`, `is_busy`, `request_cancel` |
+| All runs of all repos | `registry.known_repos`, `find_run`, `status.overview` |
+| Usage limits | state `paused_usage_limit`; `AgentResult.usage_limited`; no reset time is parsed yet |
 
-Resume must rebuild the brief (`brief.make_brief`) from the plan as committed: if the plan changed
-on the base branch since the run started, decide what wins before coding it.
+Decide early: whether `serve` runs each run as a child process (simplest for cancel, crashes and
+logs) or as a thread. The gate reads the terminal only when there is one, so a service asks on
+Telegram alone.
 
 ## Not verified
 
-- With the real CLI, one plan was drafted and one phase run end to end (all roles Sonnet, a tiny
-  Python repo). Not tried: a real plan of yours, documents over the size cap, a binary document,
-  `request_changes` from the reviewer.
-- `docs/private/` denial: verified on Windows only.
-- The GPU lock between two real `orch` processes.
-- A codex reviewer in a full run (future scope, #93).
-- `--restricted` with a named account (`CLAUDE_CONFIG_DIR`): no account is configured on this PC.
-- A real run on a Node project (lockfiles, `npm.cmd`, long installs in a fresh worktree).
+- Telegram, real: `getMe`, sending a question, and a typed reply worked. A button tap and the
+  commands are tested against a fake API only.
+- A terminal prompt at a real console (tests use a fake reader).
+- `gh pr create` against GitHub: flags read from `gh --help`; tested with a fake `gh` and, once,
+  the real `gh` refusing a local remote.
+- ntfy against the real service (no topic is set on this PC).
+- With the real CLI: one run with all roles Sonnet reached the push gate. No real run has hit a
+  gate, been resumed or had `request_changes`.
+- Linux and macOS: not run for milestone 9 until CI does.
+- Carried over: documents over the size cap, the GPU lock between two processes, a codex
+  reviewer (#93), a named account with `--restricted`, a Node project.
 
 ## Known gaps (tell the user before changing)
 
@@ -54,7 +56,7 @@ on the base branch since the run started, decide what wins before coding it.
 - A `codex` reviewer named by a repo is not confined on Windows (#93).
 - When the coder says it can't fix a failure and changes nothing, orch still uses every attempt.
 - The coder can't install packages or edit `.env.example` (#73, #75).
-- Open questions are answered by editing the plan (or the task) and starting a new run.
+- A missing test secret stops a run before it starts instead of asking (#124).
 
 ## Things that cost time
 
@@ -64,4 +66,5 @@ on the base branch since the run started, decide what wins before coding it.
 - `git status` only re-reads a file whose timestamp changed. A test that expects a content
   difference must move the mtime.
 - Tests must redirect the home folder: run worktrees default to `~/orch-worktrees`.
-- The full check now takes about 4–5 minutes on Windows.
+- A user environment variable set after a terminal opened isn't in it; open a new one.
+- The full check takes about 6–7 minutes on Windows.

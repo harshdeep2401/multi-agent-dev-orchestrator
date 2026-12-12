@@ -7,12 +7,12 @@ what changed before a commit) is done here, in code.
 from __future__ import annotations
 
 import socket
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from orch.accounts import stripped_env_vars
-from orch.config import ConfigError, OrchestratorConfig
+from orch.config import CONFIG_FILENAME, ConfigError, OrchestratorConfig
 from orch.env import DOTENV_FILENAME, Env, child_environ
 from orch.git_ops import Git
 from orch.paths import normalize, protected_hits
@@ -72,9 +72,35 @@ def command_environ(
     return child_environ(stripped_env_vars(user), base=base, extra=extra)
 
 
-def protected_changes(git: Git, since: str, config: OrchestratorConfig) -> dict[str, str]:
-    """Changed path -> protected pattern, for everything that differs from ``since``."""
-    return protected_hits(git.changed_files(since), config.effective_protected_paths)
+def protected_changes(
+    git: Git, since: str, config: OrchestratorConfig, allowed: Iterable[str] = ()
+) -> dict[str, str]:
+    """Changed path -> protected pattern, for everything that differs from ``since``.
+
+    ``allowed`` are files or folders you let this run change.
+    """
+    hits = protected_hits(git.changed_files(since), config.effective_protected_paths)
+    return {path: pattern for path, pattern in hits.items() if not is_allowed(path, allowed)}
+
+
+def is_allowed(path: str, allowed: Iterable[str]) -> bool:
+    wanted = path.casefold()
+    return any(
+        wanted == entry or wanted.startswith(f"{entry}/")
+        for entry in (normalize(a.strip()).rstrip("/").casefold() for a in allowed)
+        if entry
+    )
+
+
+def may_be_allowed(paths: Iterable[str], config: OrchestratorConfig, plan_file: str | None) -> bool:
+    """orch's own config, the instructions file and the run's plan are never an agent's."""
+    never = [CONFIG_FILENAME, config.instructions_file, *([plan_file] if plan_file else [])]
+    fixed = {normalize(n).casefold() for n in never}
+    for path in paths:
+        wanted = normalize(path.strip()).rstrip("/").casefold()
+        if wanted in fixed or any(n.startswith(f"{wanted}/") for n in fixed):
+            return False
+    return True
 
 
 def files_containing(root: Path, paths: Iterable[str], values: Iterable[str]) -> list[str]:
@@ -99,7 +125,12 @@ class Deletion:
     refused: tuple[str, ...]
 
 
-def delete_files(root: Path, requested: Iterable[str], config: OrchestratorConfig) -> Deletion:
+def delete_files(
+    root: Path,
+    requested: Iterable[str],
+    config: OrchestratorConfig,
+    allowed: Sequence[str] = (),
+) -> Deletion:
     """Delete files the coder asked for (it has no delete tool). Refuses anything risky."""
     deleted: list[str] = []
     refused: list[str] = []
@@ -119,7 +150,7 @@ def delete_files(root: Path, requested: Iterable[str], config: OrchestratorConfi
             refused.append(f"{raw}: in docs/private/")
         elif protected_hits(
             [target.relative_to(base).as_posix()], config.effective_protected_paths
-        ):
+        ) and not is_allowed(target.relative_to(base).as_posix(), allowed):
             refused.append(f"{raw}: protected")
         elif target.exists():
             target.unlink()

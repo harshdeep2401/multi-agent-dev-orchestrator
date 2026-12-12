@@ -25,9 +25,6 @@ def test_no_args_shows_help() -> None:
     "argv",
     [
         ["init"],
-        ["resume", "abc123"],
-        ["status"],
-        ["status", "abc123"],
     ],
 )
 def test_stubs_exit_with_not_implemented(argv: list[str]) -> None:

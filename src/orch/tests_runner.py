@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 import time
 from collections.abc import Iterable, Mapping
@@ -21,6 +22,29 @@ NOT_FOUND_EXIT = 127
 # - PYTHONDONTWRITEBYTECODE: no __pycache__ in the worktree. Stale .pyc files can make a fixed
 #   module still fail (same size + same mtime second), and they would get committed.
 COMMAND_ENV_DEFAULTS: dict[str, str] = {"CI": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+# "61 passed", "2 failed" (pytest, jest, vitest) and "61 passing" (mocha).
+_TEST_COUNT = re.compile(r"\b(\d+) (passed|failed|skipped|passing|failing|pending)\b")
+
+
+# unittest: "Ran 61 tests in 0.2s".
+_UNITTEST_COUNT = re.compile(r"^Ran (\d+) tests? in ")
+
+
+def test_counts(output: str) -> str:
+    """The counts of the last line reporting any, e.g. "61 passed, 2 skipped"; "" if none."""
+    for line in reversed(output.splitlines()):
+        ran = _UNITTEST_COUNT.match(line)
+        if ran:
+            return f"{ran[1]} tests"
+        found = _TEST_COUNT.findall(line)
+        if found:
+            return ", ".join(f"{number} {word}" for number, word in found)
+    return ""
+
+
+test_counts.__test__ = False  # type: ignore[attr-defined]  # not a pytest test
 
 
 @dataclass(frozen=True)
@@ -64,7 +88,11 @@ class TestResult:
 
     def summary(self) -> str:
         """One line per command, for logs, the PR body and the reviewer."""
-        lines = [f"{o.name}: {o.status_word()} in {o.duration_s:.1f}s" for o in self.outcomes]
+        lines = []
+        for o in self.outcomes:
+            counts = test_counts(o.excerpt)
+            shown = f" ({counts})" if counts else ""
+            lines.append(f"{o.name}: {o.status_word()} in {o.duration_s:.1f}s{shown}")
         lines += [f"{name}: skipped" for name in self.skipped]
         return "\n".join(lines)
 

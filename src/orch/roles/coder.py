@@ -7,7 +7,7 @@ Fixes continue the step's session, so the coder remembers what it tried.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -233,14 +233,20 @@ class Coder:
     config: OrchestratorConfig
     workdir: Path
     log_dir: Path
+    # Protected files or folders the user let this run change (shared with the run's state).
+    allowed: list[str] = field(default_factory=list)
 
     def _header(self, task: str, plan: Plan, scope: str, tiers: list[str]) -> str:
         configured = dict(self.config.tests.tiers())
         commands = [c for tier in tiers for c in configured[tier].commands]
+        protected = [f"  - `{p}`" for p in self.config.effective_protected_paths]
+        if self.allowed:
+            shown = ", ".join(f"`{p}`" for p in self.allowed)
+            protected.append(f"  The user has allowed this run to change: {shown}.")
         return _HEADER.format(
             commands="\n".join(f"  - `{c}`" for c in commands),
             scope=scope,
-            protected="\n".join(f"  - `{p}`" for p in self.config.effective_protected_paths),
+            protected="\n".join(protected),
             task=task.strip(),
             outline="\n".join(f"{s.id}. {s.title}" for s in plan.steps),
         )

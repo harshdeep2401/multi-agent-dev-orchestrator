@@ -9,10 +9,11 @@ Everything runs **on your machine, on your subscriptions**: Claude Code (Claude 
 Codex (ChatGPT) are driven as headless CLI sessions. No API keys, no per-call billing.
 
 > **Status legend:** ✅ built · 🚧 next milestones · 💡 planned after v1.
-> Built so far: milestones 1–8 (config, `orch config check`, git worktrees, command runner,
+> Built so far: milestones 1–9 (config, `orch config check`, git worktrees, command runner,
 > Claude/Codex backends, planner, run state, Windows native support, named accounts, user
 > config, usage ledger, coder, fix loop, confinement, test tiers, GPU lock, reviewer, review
-> loop, commits, plan phases, write-back, plan drafting).
+> loop, commits, plan phases, write-back, plan drafting, decision gate, Telegram and ntfy,
+> resume, cancel, push gate, PR).
 >
 > **Spec v2 (`ORCHESTRATOR_SPEC_V2.md`) is the source of truth.** Parts marked 🚧 below are
 > not built yet.
@@ -62,7 +63,7 @@ Three ideas carry the whole design:
 
 | Module | Job | Status |
 |---|---|---|
-| `cli.py` | `orch` commands (Typer). Thin: parses args, calls the modules below. | ✅ `run`, `plan new`, `plan check`, `config check`; `init`, `resume`, `status` are stubs |
+| `cli.py` | `orch` commands (Typer). Thin: parses args, calls the modules below. | ✅ `run`, `resume`, `status`, `push`, `cancel`, `bot`, `plan new`, `plan check`, `config check`; `init` is a stub |
 | `user_config.py` | User-level `config.yaml`: accounts, repos, worktrees root, notification channels; its locations. | ✅ |
 | `accounts.py` | Role → account; the environment each agent process gets. | ✅ |
 | `ledger.py` | Usage ledger, one locked JSONL file per account, shared by all runs. | ✅ |
@@ -87,12 +88,18 @@ Three ideas carry the whole design:
 | `roles/coder.py` | Implements one step in the worktree; fixes test failures; commit subject; the handoff note. | ✅ |
 | `workspace.py` | Test secrets and ports, the test environment, deletions for the coder, protected-change and secret checks before a commit. | ✅ |
 | `roles/reviewer.py` | Task + plan + test results + diff + rules → structured review (JSON schema, one retry), masked. | ✅ |
-| `loop.py` | The state machine (section 3): plan, gate, review loop. | ✅ · PR M9 |
+| `loop.py` | The state machine (section 3): run, resume, push, cancel. | ✅ |
+| `stages.py` | The plan gate and the review loop. | ✅ |
+| `publish.py`, `prbody.py` | Push gate, push, PR title and body, `gh`. | ✅ |
+| `registry.py`, `status.py` | Find a run by its id in any repo; what `status` shows. | ✅ |
+| `bot.py` | Telegram commands `/status`, `/cancel`, `/push`, `/help`. | ✅ · queue M10 |
 | `work.py` | The coder's work: each step, full-tier fixes, review fixes; runs the tiers, guards, commits. | ✅ |
 | `context.py` | What a run's phases share: state, limits, account environments. | ✅ |
 | `gpu.py` | Machine-wide lock for `gpu: true` tiers. | ✅ |
 | `state.py` | `state.json`, `calls.jsonl`, `cost.json` per run; atomic writes. | ✅ |
-| `gate.py` + `notify/` | Decision prompts, `decisions.md`, notification channels. | 🚧 M9 |
+| `gate.py` | Asks in the terminal and on Telegram, whichever answers first. | ✅ |
+| `choices.py`, `questions.py` | Every question, its options and what is recorded. | ✅ |
+| `notify/` | Alerts (Telegram, ntfy) and the Telegram inbox shared by all processes. | ✅ |
 | `budget.py` | Agent-call, runtime and (optional) notional-cost caps. | ✅ |
 
 ### Role interfaces (from the spec)
@@ -102,7 +109,7 @@ Planner.plan(task, repo_context)        -> Plan
 Coder.implement(step, plan, workdir)    -> CoderResult
 TestRunner.run(commands, workdir)       -> TestResult        ✅
 Reviewer.review(prompt)                  -> Review     ✅
-DecisionGate.ask(question, options)     -> Answer
+Gate.ask(question, context)             -> Answer | None   ✅
 ```
 
 Roles build the prompt and parse the answer. **Backends** only know how to run one CLI
@@ -136,9 +143,8 @@ mode = "read_only" (planner, reviewer)  |  "edit" (coder)
 2. **Plan** ✅: one fresh planner session (read-only) gets the task, `AGENTS.md`, a file tree
    and key config files. It must answer in a JSON schema: ordered steps (goal, files likely
    touched, acceptance criteria, `depends_on`) and `open_questions`.
-3. **Plan gate** (check ✅, asking you 🚧 M9): if there are open questions, or a step's files match `protected_paths`,
-   a full run stops
-   (milestone 9 will ask you instead). Otherwise it continues without asking.
+3. **Plan gate** ✅: if there are open questions, or a step's files match `protected_paths`,
+   you are asked. Your answers become part of the task and the planner plans again.
 4. **Each step** ✅:
    a. a fresh coder session (edit mode) gets the task, the plan, this step, the diff so far and
       the project rules;
@@ -149,8 +155,8 @@ mode = "read_only" (planner, reviewer)  |  "edit" (coder)
    d. orch checks protected paths again and looks for secrets, then commits;
    e. retries used up → the run stops and you're told why. It never loops forever.
 
-   A run that needs you (open questions, protected paths, retries used up, a limit) stops in
-   `waiting_decision` with its worktree kept; asking you is milestone 9.
+   A run that needs you (open questions, protected paths, retries used up, a limit) asks
+   (section 7). With nobody to ask it stops in `waiting_decision`, its worktree kept.
 5. **Full tier** ✅ (if configured): once, after all steps. On failure a *new* coder session
    gets the output, fixes (resumed, up to `max_fix_attempts_per_step`), and must pass `fast`
    then `full` before its commit.
@@ -160,15 +166,19 @@ mode = "read_only" (planner, reviewer)  |  "edit" (coder)
    (severity, file, line) and `needs_human_decision`; saved to `review.json`.
 7. **Review loop** ✅: on `request_changes`, a new coder session fixes all listed issues, both
    tiers must pass again, the fix is committed and a *new* reviewer session re-reviews.
-   `max_review_rounds` is the number of such fix rounds; after that the run stops. Any
-   `needs_human_decision` stops it too. A run that committed nothing is not reviewed.
+   `max_review_rounds` is the number of such fix rounds; after that you choose one more
+   round, accept it, or stop. A `needs_human_decision` asks you. A run that committed nothing is
+   not reviewed.
 8. **Write-back** ✅ (plan runs that committed something): a short read-only coder session
    drafts the handoff; orch marks the phase `done`, replaces the Handoff section (adding the
    manual checks nobody did) and commits only the plan file (`docs(plan): …`) on the run
    branch. If the note can't be drafted (error, usage limit, call cap) the handoff says so and
-   the commit still happens. Decision rows are added from milestone 9, when there are decisions.
-9. **Finish** 🚧: push the branch ✅ (guarded), open a PR with plan, test summary, review
-   summary and your decisions. Never merge.
+   the commit still happens. Your decisions are added to the Decisions table. A phase with a
+   skipped step or a skipped full-tier fix is marked `in progress`, not `done`.
+9. **Push gate and PR** ✅: with `push: ask` (default) you are asked first; "not now", or
+   nobody to ask, leaves the run `ready_not_pushed` for `orch push` or `/push`. The branch is
+   pushed (guarded) and `gh pr create` opens a PR: summary, checks with test counts, what was
+   not verified, your decisions, details. Never merge.
 
 ### Plan files and documents ✅
 
@@ -187,8 +197,14 @@ The format is `claude-kit/doc-structure.md`; only the plan file has one.
 - Documents up to 20,000 characters each (60,000 together) are put in the planner's prompt;
   larger or binary ones are named for it to read. A full run takes committed files only.
 
-Every transition is written to `state.json` first, so that `orch resume <run-id>` (milestone
-9) can continue from the phase where a run stopped.
+### Resume and cancel ✅
+
+Every transition is written to `state.json` first. `orch resume <run-id>` re-enters the same
+pipeline: finished steps, fixes and reviews are skipped, an interrupted coder session is
+continued, and a waiting question is asked again with the same buttons. The run keeps the task
+and plan phase it started with (`brief.json`), whatever the base branch says now. One process
+works on a run at a time (`run.lock`). `orch cancel` (or `/cancel`) stops a working run before
+its next agent call or test; branch and worktree are kept.
 
 ---
 
@@ -293,22 +309,44 @@ Detach with `Ctrl+b d`; the run continues. `tmux attach` brings it back.
   confinement above limits the agent's tools, not the programs your tests start. Give tests
   only throwaway credentials.
 
-## 7. Decision gate and notifications 🚧
+## 7. Decision gate and notifications ✅
 
-Triggered by: planner open questions, protected-path changes, reviewer
-`needs_human_decision`, retries used up, or any limit reached.
+| Asked when | Options (recommendation first) |
+|---|---|
+| The planner has open questions | its options; or your own answer |
+| The plan touches protected paths | plan without them · allow this run · stop |
+| The coder (or a test) changed protected paths | undo · keep · stop |
+| A step or fix still fails after its retries | try again (with a hint) · skip · stop |
+| The reviewer needs a decision | its options; or your own answer |
+| Changes still requested after the last round | one more round · accept · stop |
+| A limit is reached | stop · allow as much again |
+| The branch is ready (`push: ask`) | push and open the PR · not now |
 
-1. orch saves state, writes the question to `decisions.md`, and notifies `console`,
-   `telegram` and `ntfy` (spec v2 §9).
-2. If the terminal is open, it waits for a numbered answer there.
-3. Otherwise answer later with `orch resume <run-id>`.
+`orchestrator.yaml`, the instructions file and the run's plan can never be allowed.
 
-Channels are set up in the user config; their secrets are read from environment variables
-whose *names* are in that file ✅. Values never appear in config or logs.
+1. orch saves the question in `state.json` and `decisions.md`.
+2. It asks in the terminal, if there is one, and on Telegram, if configured. The first answer
+   wins. There is no timeout, and waiting doesn't count against `max_runtime_minutes`.
+3. With neither, the run stops; `orch resume <run-id>` asks again.
+
+**Telegram** (`notify/telegram.py`, Bot API over stdlib HTTPS): buttons, or a typed answer as a
+reply to the question's message. Only your user id, in your private chat, is obeyed. Text that
+looks like a secret is refused and not stored. Messages carry summaries, file names, counts and
+links, never code, diffs or logs, and are masked. Telegram allows one `getUpdates` caller, so
+processes share an inbox under `%LOCALAPPDATA%\orch\telegram`: whoever holds its lock polls and
+files each answer under its question's id.
+
+**Commands** `/status [run]`, `/cancel <run>`, `/push <run>`, `/help` are answered by a run that
+is waiting at a question, or by `orch bot`. Commands older than 15 minutes are not carried out.
+`orch serve` replaces `orch bot` in milestone 10.
+
+**Alerts** (needs you, paused, failed, branch ready, PR ready) go to Telegram and ntfy.
+Channels are set up in the user config; their secrets are read from environment variables whose
+*names* are in that file. Values never appear in config or logs.
 
 ## 8. Limits ✅
 
-A limit stops the run with its state saved (asking you is 🚧 M9).
+A limit asks you (stop, or allow as much again); with nobody to ask the run stops.
 
 | Limit | Default |
 |---|---|
@@ -331,7 +369,9 @@ A limit stops the run with its state saved (asking you is 🚧 M9).
 └── .orch/                         gitignored
     └── runs/<run-id>/
         ├── state.json             phase, attempts, counters, history
+        ├── brief.json             the task or phase, as the run started with it
         ├── plan.json
+        ├── decisions.md           what you were asked and answered
         ├── review.json            one entry per review round
         ├── calls.jsonl            one line per agent call, with its account
         ├── cost.json              tokens / notional cost
@@ -341,6 +381,8 @@ A limit stops the run with its state saved (asking you is 🚧 M9).
 
 %APPDATA%\orch\config.yaml        your accounts and machine settings (never in a repo)
 %LOCALAPPDATA%\orch\usage\        usage ledger, one file per account
+%LOCALAPPDATA%\orch\telegram\     shared Telegram inbox
+%LOCALAPPDATA%\orch\repos.json    repos that have had runs
 ```
 
 ## 10. Configuration
@@ -368,6 +410,7 @@ ports_for_tests: [APP_PORT]         # a free port per run
 limits: { max_fix_attempts_per_step: 3, max_review_rounds: 2, max_agent_calls: 200 }
 
 protected_paths: ["prisma/schema.prisma", "**/auth/**", ".github/workflows/**"]
+push: ask                   # ask | auto
 plans: { dir: docs/plans }   # where `orch plan new` writes
 ```
 
@@ -381,7 +424,8 @@ worktrees_root: "D:/orch-worktrees"
 ```
 
 It also takes `repos`, `concurrency`, `telegram`, `ntfy`, `usage_limit` and `retention`
-(spec §4.1): validated now, used from milestones 9–10.
+(spec §4.1): `telegram` and `ntfy` are used; `repos` helps find runs; the rest is
+validated now and used in milestone 10.
 
 ## 11. Security guardrails (summary)
 
@@ -396,7 +440,9 @@ It also takes `repos`, `concurrency`, `telegram`, `ntfy`, `usage_limit` and `ret
 | Agents never read or write `docs/private/` | `backends/claude_code.py`, `brief.py` ✅ |
 | Agents can't change the plan file of their own run | `loop._for_plan` ✅ |
 | Test secrets reach test commands only; never committed | `workspace.py` ✅ |
-| Protected paths checked before tests and before commit | `loop.py` ✅ |
+| Protected paths checked before tests and before commit | `work.py` ✅ |
+| Only your Telegram user can answer or command | `notify/telegram.py` ✅ |
+| Nothing is pushed without your yes when `push: ask` | `publish.py` ✅ |
 | Protected paths always include `orchestrator.yaml` + `AGENTS.md` | `config.py` ✅ |
 | Commands run without a shell, with timeouts | `proc.py` ✅ |
 | Limits enforced in code | `budget.py` + `roles/base.AgentCaller` ✅ |
@@ -416,10 +462,11 @@ It also takes `repos`, `concurrency`, `telegram`, `ntfy`, `usage_limit` and `ret
 | 6 | Coder, fix loop, confinement, tiers: edit mode, worktree confinement on Windows, `fast` tier, secrets for tests, ports, protected-path check on changed files, commits | ✅ |
 | 7 | Full tier and reviewer loop: `full` tier, GPU lock, review against the instructions file, review loop, `manual` list | ✅ |
 | 8 | Plan phases and write-back: plan-file format, `--plan --phase`, `orch plan check`, `orch plan new`, documents, write-back commit | ✅ |
-| 9 | Decision gate, Telegram, PR: gate, notifier channels, bot commands (except queue), resume, limits, push gate, PR body | 🚧 next |
-| 10 | Service, queue, concurrency: `orch serve`, boot start, editable queue, slots per Claude account, usage-limit pause/resume, account-fallback prompt | 🚧 |
+| 9 | Decision gate, Telegram, PR: gate, notifier channels, bot commands (except queue), resume, limits, push gate, PR body | ✅ |
+| 10 | Service, queue, concurrency: `orch serve`, boot start, editable queue, slots per Claude account, usage-limit pause/resume, account-fallback prompt | 🚧 next |
 | 11 | Polish: README (Windows setup, Telegram bot, account logins), `orch init` templates, examples | 🚧 |
 
 **Later (not in v2)** 💡: codebase graph for the planner (off by default), `wsl` test runner,
 context handoff at a token threshold, live view of coder/reviewer logs, more notification
-channels (Discord, webhook). Step-level parallelism is not planned.
+channels (Discord, webhook), a Telegram topic per project, a setup guide for reaching the PC
+remotely (Tailscale, OpenSSH, AnyDesk unattended, power and reboot settings; outside `orch`). Step-level parallelism is not planned.

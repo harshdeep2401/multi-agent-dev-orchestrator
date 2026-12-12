@@ -1,54 +1,55 @@
-"""The run state machine: INIT -> PLAN -> plan gate -> STEPS -> full tier -> REVIEW -> write-back.
+"""The run state machine: PLAN -> plan gate -> STEPS -> full tier -> REVIEW -> write-back -> PR.
 
-The work on each step is in ``work.py``. Asking you at the gate, resume and the PR arrive in
-milestone 9; until then a run that needs you stops with its state saved.
+The work on each step is in ``work.py``, the push and PR in ``publish.py``. Every phase reads
+what is already done from the run's state, so ``resume_run`` is the same pipeline entered
+again. A run asks you when it needs you (``gate.py``); with nobody to ask, it stops.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
+from orch import choices, registry
 from orch.accounts import Account, resolve_accounts
 from orch.backends import BackendFactory, make_backend
 from orch.brief import Brief, find_documents, make_brief, render_documents, repo_path
 from orch.budget import BudgetExceededError
-from orch.config import ConfigError, OrchestratorConfig, RoleConfig, load_config
-from orch.context import Echo, RunContext, StopRun
-from orch.git_ops import Git, GitError, GuardrailError, create_worktree, slugify
+from orch.config import ConfigError, OrchestratorConfig, load_config
+from orch.context import Echo, RunContext, StopRun, UserStopped
+from orch.env import Env
+from orch.gate import Asker
+from orch.git_ops import Git, GitError, GuardrailError, Worktree, create_worktree, slugify
 from orch.ledger import UsageLedger
 from orch.logging_utils import redact
-from orch.plan import Plan, protected_hits_in_plan, render_markdown
+from orch.notify import Notifier
+from orch.plan import Plan
 from orch.planfile import parse_plan
+from orch.publish import publish
 from orch.repo_context import build_repo_context
 from orch.roles.base import UsageLimitError
 from orch.roles.drafter import Drafter, render_plan
-from orch.roles.planner import Planner, PlannerError
-from orch.roles.reviewer import Review, Reviewer, ReviewerError
-from orch.state import Phase, RunState, RunStore, StepState, atomic_write_json, atomic_write_text
+from orch.roles.planner import PlannerError
+from orch.roles.reviewer import Review, ReviewerError
+from orch.stages import PlanOutcome as PlanOutcome  # what run_plan_only returns
+from orch.stages import last_review, make_plan, plan_gate, review_loop
+from orch.state import (
+    Phase,
+    RunCancelled,
+    RunState,
+    RunStore,
+    StateError,
+    StepState,
+    atomic_write_json,
+    atomic_write_text,
+)
 from orch.user_config import UserConfig, load_user_config
-from orch.work import Work
+from orch.work import FULL_FIX, Work
 from orch.workspace import assign_ports, read_test_secrets, redaction_values
 from orch.writeback import write_back
-
-
-@dataclass
-class PlanOutcome:
-    state: RunState
-    plan: Plan | None = None
-    # Step id -> [(file, pattern)] the plan touches that are protected.
-    protected: dict[int, list[tuple[str, str]]] = field(default_factory=dict)
-    error: str | None = None
-
-    @property
-    def ok(self) -> bool:
-        return self.plan is not None
-
-    @property
-    def needs_decision(self) -> bool:
-        return bool(self.plan and (self.plan.open_questions or self.protected))
 
 
 @dataclass
@@ -65,6 +66,11 @@ class RunOutcome:
         return self.reason is None
 
     @property
+    def skipped(self) -> list[str]:
+        steps = [f"step {s.id}" for s in self.state.steps if s.status == "skipped"]
+        return steps + [f"{f.name} fix" for f in self.state.fixes if f.status == "skipped"]
+
+    @property
     def commits(self) -> list[str]:
         work = [w.commit for w in [*self.state.steps, *self.state.fixes]]
         return [c for c in [*work, self.state.writeback_commit] if c]
@@ -76,36 +82,6 @@ def _for_plan(config: OrchestratorConfig, brief: Brief) -> OrchestratorConfig:
         return config
     protected = [*config.protected_paths, brief.plan_path]
     return config.model_copy(update={"protected_paths": protected})
-
-
-def _plan(run: RunContext, brief: Brief, account: Account, workdir: Path) -> PlanOutcome:
-    """One planner call (plus retry) in ``workdir``; writes plan.json and plan.md."""
-    role: RoleConfig = run.config.roles.planner
-    planner = Planner(
-        backend=run.backend_factory(role.backend, run.agent_env(account)),
-        role=role,
-        caller=run.caller(account),
-        config=run.config,
-        workdir=workdir,
-        log_dir=run.store.logs_dir(run.state.run_id),
-        timeout_s=run.time_left(run.config.limits.agent_timeout_minutes),
-    )
-    run.move("planning", f"{role.backend}/{role.model}")
-    run.echo(f"orch: planning with {role.backend} / {role.model} ({account.name}) ...")
-    plan = planner.plan(
-        brief.text,
-        build_repo_context(workdir, run.config.instructions_file),
-        render_documents(workdir, brief.documents),
-    )
-    protected = protected_hits_in_plan(plan, run.config.effective_protected_paths)
-    run_dir = run.store.run_dir(run.state.run_id)
-    atomic_write_json(run_dir / "plan.json", plan.model_dump(mode="json"))
-    atomic_write_text(run_dir / "plan.md", render_markdown(plan, protected))
-    note = f"{len(plan.steps)} steps, {len(plan.open_questions)} open questions"
-    if protected:
-        note += f", protected paths in steps {sorted(protected)}"
-    run.move("planned", note)
-    return PlanOutcome(run.state, plan=plan, protected=protected)
 
 
 def run_plan_only(
@@ -148,7 +124,7 @@ def run_plan_only(
         echo,
     )
     try:
-        return _plan(run, brief, account, repo_root)
+        return make_plan(run, brief, account, repo_root)
     except UsageLimitError as exc:
         run.move("paused_usage_limit", str(exc))
         return PlanOutcome(state, error=f"usage limit reached: {exc}")
@@ -241,6 +217,9 @@ def run_plan_draft(
     return DraftOutcome(state, path=relative)
 
 
+# --------------------------------------------------------------------------- full runs
+
+
 def run_task(
     repo_root: Path,
     task: str,
@@ -254,11 +233,14 @@ def run_task(
     config: OrchestratorConfig | None = None,
     user_config: UserConfig | None = None,
     ledger: UsageLedger | None = None,
+    asker: Asker | None = None,
+    notifier: Notifier | None = None,
 ) -> RunOutcome:
     """Plan ``task`` and carry out every step on a new ``orch/`` branch in its own worktree.
 
     With ``plan_file`` and ``phase``, the work is that phase (``task`` adds notes to it), and
-    the last commit updates the plan file.
+    the last commit updates the plan file. ``asker`` answers its questions; without one a run
+    that needs you stops.
 
     Raises ConfigError or GitError, before a run exists, when the repo isn't ready.
     """
@@ -280,6 +262,8 @@ def run_task(
     store = RunStore(repo_root)
     state = store.create(brief.title, base_branch=config.base_branch, now=clock(), plan_only=False)
     state.plan_file, state.plan_phase = brief.plan_path, brief.phase_id
+    atomic_write_json(store.path(state.run_id, "brief.json"), asdict(brief))
+    registry.remember(repo_root)
     echo(f"orch: run {state.run_id}")
     run = RunContext(
         store,
@@ -290,17 +274,13 @@ def run_task(
         clock,
         backend_factory or make_backend,
         echo,
+        asker=asker,
+        notifier=notifier,
+        subject=_subject(brief),
+        secrets=tuple(redaction_values(secrets)),
     )
-    outcome = RunOutcome(state)
-    masked = redaction_values(secrets)
 
-    def stop(phase: Phase, reason: str) -> RunOutcome:
-        outcome.reason = redact(reason, masked)
-        state.error = outcome.reason
-        run.move(phase, outcome.reason)
-        return outcome
-
-    try:
+    def prepare() -> Worktree:
         worktree = create_worktree(
             repo_root,
             base_branch=config.base_branch,
@@ -311,100 +291,282 @@ def run_task(
         )
         state.branch = worktree.branch
         state.worktree = str(worktree.path)
+        state.base_sha = worktree.base_sha
         state.ports = assign_ports(config.ports_for_tests)
         store.save(state)
         echo(f"orch: branch {worktree.branch} in {worktree.path}")
+        return worktree
 
-        planned = _plan(run, brief, accounts["planner"], worktree.path)
-        outcome.plan = plan = planned.plan
-        if plan is None:  # plan() raises instead; this is for the type checker
-            return stop("failed", "the planner returned no plan")
-        if planned.needs_decision:
-            return stop("waiting_decision", _plan_gate_reason(planned, brief))
-
-        state.steps = [StepState(id=s.id, title=s.title) for s in plan.steps]
-        store.save(state)
-        work = Work(run, brief.text, plan, worktree, accounts["coder"], secrets)
-        work.run_steps()
-        if outcome.commits:  # with nothing committed there is nothing to test or review
-            work.run_full()
-            _review(run, work, outcome, accounts["reviewer"])
-            write_back(run, work, brief)
-    except UsageLimitError as exc:
-        return stop("paused_usage_limit", f"usage limit reached: {exc}")
-    except (StopRun, BudgetExceededError) as exc:
-        return stop("waiting_decision", str(exc))
-    except (PlannerError, ReviewerError, ConfigError, GitError, GuardrailError, OSError) as exc:
-        return stop("failed", str(exc))
-
-    run.move("done", f"{len(outcome.commits)} commits on {state.branch}")
-    return outcome
+    return _drive(run, brief, accounts, secrets, prepare)
 
 
-def _review(run: RunContext, work: Work, outcome: RunOutcome, account: Account) -> None:
-    """Review, fix and re-review until approved. Raises StopRun when the user is needed."""
-    role = run.config.roles.reviewer
-    reviewer = Reviewer(
-        backend=run.backend_factory(role.backend, run.agent_env(account)),
-        role=role,
-        caller=run.caller(account),
-        config=run.config,
-        workdir=work.worktree.path,
-        log_dir=run.store.logs_dir(run.state.run_id),
-        secrets=work.masked,
+def resume_run(
+    repo_root: Path,
+    run_id: str,
+    *,
+    echo: Echo,
+    clock: Callable[[], datetime] = datetime.now,
+    backend_factory: BackendFactory | None = None,
+    user_config: UserConfig | None = None,
+    ledger: UsageLedger | None = None,
+    asker: Asker | None = None,
+    notifier: Notifier | None = None,
+) -> RunOutcome:
+    """Continue a run from where it stopped, asking its waiting question again.
+
+    It keeps the task and plan phase it started with, whatever the base branch says now.
+    Raises ConfigError, StateError or GitError when there is nothing to continue.
+    """
+    store = RunStore(repo_root)
+    state = store.load(run_id)
+    if state.plan_only:
+        raise StateError(f"run {run_id} only planned: there is nothing to resume")
+    if state.phase == "done":
+        raise StateError(f"run {run_id} is finished")
+    brief = _load_brief(store, run_id)
+    if not (state.worktree and state.branch and state.base_sha and Path(state.worktree).is_dir()):
+        raise StateError(f"run {run_id} has no worktree to continue in: start a new run")
+    config = _for_plan(load_config(repo_root), brief)
+    user_config = user_config or load_user_config()
+    accounts = resolve_accounts(config, user_config)
+    secrets = read_test_secrets(repo_root, config.secrets_for_tests)
+    worktree = Worktree(
+        path=Path(state.worktree),
+        branch=state.branch,
+        base_branch=state.base_branch,
+        base_sha=state.base_sha,
     )
-    history: list[dict[str, object]] = []
-    fix_rounds = run.config.limits.max_review_rounds
-    for round_no in range(1, fix_rounds + 2):
-        run.move("reviewing", f"round {round_no}, {role.backend}/{role.model}")
-        run.echo(f"orch: reviewing with {role.backend} / {role.model} (round {round_no}) ...")
-        prompt = reviewer.build_prompt(
-            work.task, work.plan, work.diff(), run.state.checks, work.rules
+    registry.remember(repo_root)
+    run = RunContext(
+        store,
+        state,
+        config,
+        user_config,
+        ledger or UsageLedger(),
+        clock,
+        backend_factory or make_backend,
+        echo,
+        asker=asker,
+        notifier=notifier,
+        subject=_subject(brief),
+        secrets=tuple(redaction_values(secrets)),
+    )
+
+    def prepare() -> Worktree:
+        echo(f"orch: resuming run {run_id} ({state.phase})")
+        # The time nothing was running doesn't count against max_runtime_minutes.
+        state.idle_s += max((clock() - state.updated_at).total_seconds(), 0.0)
+        state.error = None
+        store.clear_cancel(run_id)
+        if state.phase == "paused_usage_limit":
+            run.notify("Resumed after the usage limit.")
+        return worktree
+
+    return _drive(run, brief, accounts, secrets, prepare)
+
+
+def _subject(brief: Brief) -> str:
+    """The phase or task, as messages name it."""
+    return brief.title.splitlines()[0][:80]
+
+
+def _load_brief(store: RunStore, run_id: str) -> Brief:
+    try:
+        data = json.loads(store.path(run_id, "brief.json").read_text(encoding="utf-8"))
+        for name in ("documents", "warnings"):
+            data[name] = tuple(data[name])
+        return Brief(**data)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateError(f"run {run_id} can't be resumed: its brief.json is unreadable") from exc
+
+
+def _drive(
+    run: RunContext,
+    brief: Brief,
+    accounts: dict[str, Account],
+    secrets: dict[str, str],
+    prepare: Callable[[], Worktree],
+) -> RunOutcome:
+    """Run the pipeline, holding the run's lock, and record why it stopped if it did."""
+    state = run.state
+    outcome = RunOutcome(state)
+
+    def stop(phase: Phase, reason: str, notice: str = "") -> RunOutcome:
+        outcome.reason = redact(reason, run.secrets)
+        state.error = outcome.reason
+        run.move(phase, outcome.reason)
+        if notice:
+            run.notify(f"{notice}: {outcome.reason.splitlines()[0][:300]}")
+        return outcome
+
+    lock = run.store.lock(state.run_id)
+    try:
+        worktree = prepare()
+        while True:
+            try:
+                _execute(run, brief, accounts, secrets, worktree, outcome)
+                return outcome
+            except BudgetExceededError as exc:
+                _raise_limit(run, exc)  # raises unless you allow more
+    except UsageLimitError as exc:
+        return stop(
+            "paused_usage_limit",
+            f"usage limit reached: {exc}",
+            f"Paused (`orch resume {state.run_id}` once it resets)",
         )
-        review = reviewer.review(
-            prompt,
-            round_no=round_no,
-            timeout_s=run.time_left(run.config.limits.agent_timeout_minutes),
-        )
+    except (UserStopped, RunCancelled) as exc:
+        state.pending = None
+        return stop("cancelled", str(exc))
+    except StopRun as exc:
+        return stop("waiting_decision", str(exc), "Stopped, needs you")
+    except (
+        PlannerError,
+        ReviewerError,
+        ConfigError,
+        StateError,
+        GitError,
+        GuardrailError,
+        OSError,
+    ) as exc:
+        return stop("failed", str(exc), "Run failed")
+    finally:
+        lock.release()
+
+
+def _raise_limit(run: RunContext, exc: BudgetExceededError) -> None:
+    """Ask for a bigger allowance. Returns only if you grant one."""
+    limits = run.config.limits
+    cost = limits.max_notional_cost_usd or 0.0
+    more = {
+        "agent_calls": f"{limits.max_agent_calls} agent calls",
+        "runtime": f"{limits.max_runtime_minutes} minutes",
+        "cost": f"${cost:.2f} notional",
+    }[exc.limit]
+    answer = run.ask(choices.limit(exc, more))
+    if answer.key != "more":
+        raise UserStopped(f"you stopped the run: {exc}")
+    if exc.limit == "agent_calls":
+        run.state.extra_agent_calls += limits.max_agent_calls
+    elif exc.limit == "runtime":
+        run.state.extra_runtime_minutes += limits.max_runtime_minutes
+    else:
+        run.state.extra_cost_usd += cost
+    run.store.save(run.state)
+
+
+def _execute(
+    run: RunContext,
+    brief: Brief,
+    accounts: dict[str, Account],
+    secrets: dict[str, str],
+    worktree: Worktree,
+    outcome: RunOutcome,
+) -> None:
+    """Every phase not yet done, in order."""
+    state = run.state
+    run.check_cancelled()
+
+    def on_plan(plan: Plan) -> None:
+        outcome.plan = plan
+
+    def on_review(review: Review) -> None:
         outcome.review = review
-        history.append({"round": round_no, **review.model_dump(mode="json")})
-        atomic_write_json(run.store.path(run.state.run_id, "review.json"), history)
-        run.state.review_rounds = round_no
-        run.state.verdict = review.verdict
-        run.store.save(run.state)
-        run.echo(f"orch: review: {review.verdict}, {len(review.issues)} issue(s)")
-        if review.needs_human_decision:
-            questions = "; ".join(q.question for q in review.needs_human_decision)
-            raise StopRun(f"the reviewer needs your decision: {questions}")
-        if review.verdict == "approve":
-            return
-        if round_no <= fix_rounds:
-            work.fix_review(_render_issues(review), round_no)
-    titles = "; ".join(i.title for i in review.issues)
-    raise StopRun(f"the reviewer still requests changes after {fix_rounds} fix round(s): {titles}")
+
+    plan = plan_gate(run, brief, accounts["planner"], worktree.path, on_plan)
+    if not state.steps:
+        state.steps = [StepState(id=s.id, title=s.title) for s in plan.steps]
+        run.store.save(state)
+    work = Work(run, brief.text, plan, worktree, accounts["coder"], secrets)
+    work.run_steps()
+    work.finish_fixes()
+    if not outcome.commits:  # with nothing committed there is nothing to test or review
+        state.pending = None
+        run.move("done", f"no commits on {state.branch}")
+        return
+    if not state.full_done:
+        if FULL_FIX not in work.skipped_fixes():  # skipped by you: don't run it all again
+            work.run_full()
+        state.full_done = True
+        run.store.save(state)
+    if not state.review_done:
+        review_loop(run, work, accounts["reviewer"], on_review)
+        state.review_done = True
+        run.store.save(state)
+    else:
+        outcome.review = last_review(run)
+    if not state.writeback_done:
+        write_back(run, work, brief)
+        state.writeback_done = True
+        run.store.save(state)
+    publish(run, brief, plan)
 
 
-def _render_issues(review: Review) -> str:
-    lines = [review.summary, ""]
-    for n, issue in enumerate(review.issues, 1):
-        where = f" ({issue.where()})" if issue.file else ""
-        lines.append(f"{n}. [{issue.severity}] {issue.title}{where}\n   {issue.detail}")
-    return "\n".join(lines)
+# --------------------------------------------------------------------- push and cancel
 
 
-def _plan_gate_reason(planned: PlanOutcome, brief: Brief) -> str:
-    reasons = []
-    if planned.plan and planned.plan.open_questions:
-        answer = (
-            f"record your answers in the Decisions table of {brief.plan_path}, commit"
-            if brief.plan_path
-            else "add your answers to the task text"
+def push_run(
+    repo_root: Path,
+    run_id: str,
+    *,
+    echo: Echo,
+    clock: Callable[[], datetime] = datetime.now,
+    user_config: UserConfig | None = None,
+    notifier: Notifier | None = None,
+) -> str:
+    """Push a finished run's branch and open its PR, as you asked. Returns what happened."""
+    store = RunStore(repo_root)
+    state = store.load(run_id)
+    if state.phase not in ("ready_not_pushed", "waiting_push"):
+        if state.pr_url:
+            return f"run {run_id} already has a PR: {state.pr_url}"
+        raise StateError(
+            f"run {run_id} is {state.phase}: only a finished, unpushed run can be pushed"
         )
-        reasons.append(
-            f"the plan has {len(planned.plan.open_questions)} open question(s): "
-            f"{answer} and run again"
-        )
-    if planned.protected:
-        files = sorted({f for hits in planned.protected.values() for f, _ in hits})
-        reasons.append(f"the plan would change protected paths ({', '.join(files)})")
-    return "; ".join(reasons)
+    brief = _load_brief(store, run_id)
+    config = _for_plan(load_config(repo_root), brief)
+    user_config = user_config or load_user_config()
+    try:
+        source = store.path(run_id, "plan.json").read_text(encoding="utf-8")
+        plan = Plan.model_validate_json(source)
+    except (OSError, ValueError) as exc:
+        raise StateError(f"run {run_id}: plan.json is unreadable") from exc
+    dotenv = Env.load(repo_root, environ={}).dotenv
+    secrets = {name: dotenv.get(name, "") for name in config.secrets_for_tests}
+    run = RunContext(
+        store,
+        state,
+        config,
+        user_config,
+        UsageLedger(),
+        clock,
+        make_backend,
+        echo,
+        notifier=notifier,
+        subject=_subject(brief),
+        secrets=tuple(redaction_values(secrets)),
+    )
+    lock = store.lock(run_id)
+    try:
+        publish(run, brief, plan, asked=True)
+    finally:
+        lock.release()
+    if state.pr_url:
+        return f"PR ready: {state.pr_url}"
+    return f"not pushed: {state.history[-1].note}"
+
+
+def cancel_run(
+    repo_root: Path, run_id: str, *, clock: Callable[[], datetime] = datetime.now
+) -> str:
+    """Cancel a run. Its branch and worktree are kept. Returns what happened."""
+    store = RunStore(repo_root)
+    state = store.load(run_id)
+    if state.phase in ("done", "cancelled"):
+        return f"run {run_id} is already {state.phase}"
+    if store.is_busy(run_id):
+        store.request_cancel(run_id)
+        return f"run {run_id} will stop before its next agent call or test"
+    state.pending = None
+    state.error = "you cancelled this run"
+    store.transition(state, "cancelled", state.error, clock())
+    return f"run {run_id} cancelled; its branch and worktree are kept"

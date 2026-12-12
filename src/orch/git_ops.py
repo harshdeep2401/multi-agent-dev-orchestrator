@@ -215,6 +215,29 @@ class Git:
         self.run("commit", "--quiet", "--file", "-", "--only", "--", *literal, input_text=message)
         return self.rev("HEAD")
 
+    def discard(self, base_branch: str, paths: Sequence[str] | None = None) -> None:
+        """Throw away uncommitted changes (all of them, or ``paths``) on the work branch.
+
+        Only in orch's own worktrees. Files git ignores (installed packages) are kept.
+        """
+        if not self.worktree:
+            raise GuardrailError("refusing to discard changes outside an orch worktree")
+        assert_work_branch(self.current_branch(), base_branch)
+        if paths is None:
+            self.run("reset", "--quiet", "--hard", "HEAD")
+            self.run("clean", "--quiet", "--force", "-d")
+            return
+        for path in paths:
+            literal = f":(literal){path}"
+            if self.succeeds("cat-file", "-e", f"HEAD:{path}"):
+                self.run("checkout", "--quiet", "HEAD", "--", literal)
+            else:
+                self.run("rm", "--quiet", "--cached", "--ignore-unmatch", "--", literal)
+                (self.cwd / path).unlink(missing_ok=True)
+
+    def has_remote(self, name: str = "origin") -> bool:
+        return name in self.run("remote").split()
+
     def push(self, branch: str, base_branch: str, remote: str = "origin") -> None:
         assert_work_branch(branch, base_branch)
         # Explicit refspec: push exactly this branch to the same name, nothing else.

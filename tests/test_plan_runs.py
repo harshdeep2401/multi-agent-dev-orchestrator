@@ -10,6 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 import orch.loop
+import orch.stages
 from orch.brief import render_documents
 from orch.cli import app
 from orch.config import ConfigError
@@ -329,7 +330,7 @@ def test_a_document_that_fails_mid_run_is_reported(
     def refuse(*_: object) -> str:
         raise ConfigError("document 'docs/product.md' is outside the repository")
 
-    monkeypatch.setattr(orch.loop, "render_documents", refuse)
+    monkeypatch.setattr(orch.stages, "render_documents", refuse)
     outcome, _ = run_phase(repo, FakeBackend())
     assert outcome.state.phase == "failed"
     assert "outside the repository" in (outcome.reason or "")

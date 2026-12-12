@@ -101,7 +101,7 @@ def test_two_steps_are_tested_and_committed(repo: Path) -> None:
     outcome, lines = run(repo, backend)
 
     assert outcome.ok, outcome.reason
-    assert outcome.state.phase == "done"
+    assert outcome.state.phase == "ready_not_pushed"  # the repo has no remote
     assert log_of(repo, outcome) == ["test: cover app", "feat: add app"]
     assert not (worktree(outcome) / "old.txt").exists()
     assert "old.txt" in git(worktree(outcome), "show", "--stat", "HEAD")
@@ -378,7 +378,7 @@ def test_cli_run(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "orch: done: 1 commit on orch/add-app-" in result.output
     assert "review: approved after 1 round" in result.output
     assert "[minor] Naming app.txt:1" in result.output
-    assert "not done: push and PR" in result.output
+    assert "not pushed; when you want the PR: orch push" in result.output
 
 
 def test_cli_run_stopped(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

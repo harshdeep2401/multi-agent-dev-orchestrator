@@ -41,6 +41,7 @@ class AgentCaller:
     account: str
 
     def call(self, role: str, backend: AgentBackend, request: AgentRequest) -> AgentResult:
+        self.store.check_cancelled(self.state.run_id)
         check_can_call(self.state, self.limits)  # raises BudgetExceededError
         started = self.clock()
         result = backend.run(request)
